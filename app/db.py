@@ -81,6 +81,7 @@ ref_fingerprints = Table(
     Column("hash", BigInteger, nullable=False),
     Index("ix_ref_fingerprints_hash", "hash"),
     Index("ix_ref_fingerprints_ref", "ref_id"),
+    Index("ix_ref_fingerprints_hash_ref", "hash", "ref_id"),
 )
 
 # Ustawienia edytowalne w aplikacji (tylko tryb mobilny — na serwerze konfiguracja jest w .env).
@@ -232,7 +233,7 @@ def delete_jobs_with_status(owner: str, statuses: tuple[str, ...]) -> int:
 
 def get_job(job_id: str, owner: str | None = None, with_report: bool = False) -> dict | None:
     cols = [c for c in jobs.c if c.name != "text" and (with_report or c.name != "report")]
-    q = select(*cols).where(jobs.c.id == job_id)
+    q = select(*cols).where(and_(jobs.c.id == job_id, jobs.c.expires_at > utcnow()))
     if owner is not None:
         q = q.where(jobs.c.owner == owner)
     with get_engine().connect() as conn:
@@ -337,15 +338,17 @@ def candidate_references(owner: str, hashes: set[int], limit: int = 30, min_hits
     """Dokumenty bazy lokalnej dzielące z tekstem najwięcej odcisków (najlepsze najpierw)."""
     if not hashes:
         return []
-    visible = select(reference_docs.c.id).where(or_(reference_docs.c.owner == owner, reference_docs.c.owner == ""))
     counts: dict[int, int] = {}
     values = list(hashes)
     with get_engine().connect() as conn:
         for i in range(0, len(values), 500):
             q = (
                 select(ref_fingerprints.c.ref_id, func.count())
+                .select_from(
+                    ref_fingerprints.join(reference_docs, ref_fingerprints.c.ref_id == reference_docs.c.id)
+                )
                 .where(ref_fingerprints.c.hash.in_(values[i:i + 500]))
-                .where(ref_fingerprints.c.ref_id.in_(visible))
+                .where(or_(reference_docs.c.owner == owner, reference_docs.c.owner == ""))
                 .group_by(ref_fingerprints.c.ref_id)
             )
             for ref_id, n in conn.execute(q):
@@ -433,11 +436,12 @@ def cache_get(provider: str, query: str, max_age_hours: int):
 
 def cache_put(provider: str, query: str, results: list) -> None:
     key = _cache_key(provider, query)
+    # Prywatność (RODO): nie przechowujemy jawnych fragmentów pracy w kolumnie query (lookup po SHA-256).
     with get_engine().begin() as conn:
         conn.execute(delete(search_cache).where(search_cache.c.key == key))
         conn.execute(
             insert(search_cache).values(
-                key=key, provider=provider, query=query, results=json.dumps(results, ensure_ascii=False),
+                key=key, provider=provider, query="", results=json.dumps(results, ensure_ascii=False),
                 created_at=utcnow(),
             )
         )

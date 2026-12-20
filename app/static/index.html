@@ -39,8 +39,12 @@
     <form method="dialog" id="access-form">
       <h2>Klucz dostępu</h2>
       <p class="muted">Ta instancja wymaga klucza dostępu ustawionego przez administratora.</p>
+      <div id="access-error" class="alert error hidden" role="alert"></div>
       <input id="access-input" type="password" autocomplete="current-password" required aria-label="Klucz dostępu">
-      <div class="row end"><button class="btn primary" value="ok">Zapisz</button></div>
+      <div class="row end">
+        <button class="btn" type="button" id="access-cancel">Anuluj</button>
+        <button class="btn primary" value="ok">Zapisz</button>
+      </div>
     </form>
   </dialog>
 </body>

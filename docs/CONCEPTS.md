@@ -2,31 +2,35 @@
 
 | Pojęcie | Znaczenie w PlagCheck |
 |---------|----------------------|
-| **Fraza kontrolna** | Okno 10–15 kolejnych słów z jednego zdania, wysyłane do wyszukiwarki w cudzysłowie. Wybierane tak, by miało dużo słów treściowych i mało liczb/zwrotów szablonowych; budżet rozkładany równomiernie na cały dokument. |
+| **Fraza kontrolna** | Okno 7–9 kolejnych słów z jednego zdania (preferowane bez ciężkiej interpunkcji wewnątrz), wysyłane do wyszukiwarki w cudzysłowie. Budżet rozkładany równomiernie na cały dokument. |
 | **Token** | Słowo z offsetem znakowym w tekście (pozwala podświetlać fragmenty). |
 | **Składanie (fold)** | Małe litery + usunięcie ogonków (`zażółć → zazolc`) — dopasowanie odporne na brak polskich znaków. |
-| **Rdzeń (stem)** | Słowo po obcięciu końcówki fleksyjnej (`analizą, analizy → analiz`). Lekka namiastka lematyzacji. |
-| **Shingle (n-gram słowny)** | Ciąg 5 kolejnych złożonych tokenów. Wspólne shingle = dosłowne dopasowanie. |
+| **Rdzeń (stem)** | Słowo po obcięciu końcówki fleksyjnej (`analizą, analizy → analiz`) lub lemat z `simplemma` w profilu `full`. |
+| **Shingle (n-gram słowny)** | Ciąg 5 kolejnych złożonych tokenów (oraz równolegle rdzeni — `stem-shingles` dla zmian fleksyjnych). Wspólne shingle = dosłowne/bliskie dopasowanie. |
 | **Mostkowanie luk** | Wypełnienie ≤ 2 niedopasowanych słów między dopasowaniami w tym samym zdaniu — wykrywa podmianę pojedynczych słów. |
-| **Minimalny przebieg** | Dopasowanie musi mieć ≥ 8 słów, inaczej jest ignorowane (typowe zbitki językowe to nie plagiat). |
-| **Parafraza** | Zdanie, którego wektor TF-IDF rdzeni ma cosinus ≥ `PARAPHRASE_THRESHOLD` (0,6) z jakimś zdaniem źródła i dzieli z nim ≥ 4 rdzenie. |
+| **Minimalny przebieg** | Dopasowanie musi mieć ≥ 8 słów (≥ 9 dla `stem-shingles`), inaczej jest ignorowane (typowe zbitki językowe to nie plagiat). |
+| **Parafraza** | Zdanie lub para sąsiednich zdań (okno 2-zdaniowe), których wektor TF-IDF rdzeni ma cosinus ≥ `PARAPHRASE_THRESHOLD` (0,6) ze źródłem. |
 | **Próg podobieństwa** | `PARAPHRASE_THRESHOLD` — wyższy = mniej fałszywych trafień, mniej wykrytych parafraz. |
 | **Podobieństwo (%)** | Udział słów *niewyłączonych* oznaczonych jako dopasowanie dokładne lub parafraza. |
 | **Udział źródła** | Słowa przypisane do danego źródła (każde słowo liczone raz — pierwszeństwo ma źródło z największym wkładem). |
 | **Wyłączone** | Cytaty w cudzysłowie, bibliografia, spis treści, opcjonalnie akty prawne — nie liczą się do podobieństwa ani do mianownika. |
 | **Burstiness** | Współczynnik zmienności długości zdań. Ludzie piszą zdania o bardzo różnej długości; LLM — bardziej jednolite. |
-| **Fraza-marker AI** | Zwrot nadreprezentowany w tekstach LLM (silne: „warto zauważyć”, „odgrywa kluczową rolę”; słabe: „ponadto”, „w kontekście”). |
+| **Fraza-marker AI** | Zwrot-klisza nadreprezentowany w tekstach LLM, dopasowywany na granicach słów bez duplikacji i bez ogólnej terminologii naukowej. |
+| **MATTR** | Moving-Average Type-Token Ratio — wskaźnik bogactwa słownictwa liczony w oknie przesuwnym (odporny na długość dokumentu). |
+| **Semantic smoothness** | (Profil full / APK) Średnia spójność kosinusowa kolejnych zdań $\cos(s_i, s_{i+1})$ liczona już załadowanym modelem `MiniLM`. |
 | **Sygnał** | Cecha przeskalowana do −1…+1 (+ = bardziej „AI”). Ważona suma + funkcja logistyczna = prawdopodobieństwo AI. |
 | **Fragment (chunk)** | ~250 słów (granice zdań/akapitów) oceniany osobno w detekcji AI. |
 | **Owner token** | Losowy identyfikator przeglądarki (localStorage) — historia bez kont użytkowników. |
+| **Token sesji APK** | Jednorazowy token `X-Mobile-Token` generowany przy starcie serwera w telefonie — chroni `127.0.0.1` przed innymi aplikacjami. |
 | **Baza wspólna** | Pliki referencyjne z `owner=''` (import przez `app.worker import-refs`), widoczne dla wszystkich. |
 | **Zadanie (job)** | Jedno sprawdzenie: `pending → running → done/error`. Tekst kasowany po zakończeniu, raport wygasa po TTL. |
 | **Zadanie „stale”** | `running` bez postępu > `JOB_STALE_MINUTES` — proces zginął; zadanie wraca do kolejki. |
-| **Profil lite / full** | lite = CT8, czysty Python; full = Docker z modelem embeddingów (parafrazy synonimiczne). Wybierany automatycznie. |
+| **Profil lite / full** | lite = CT8, czysty Python; full = Docker z modelem embeddingów (parafrazy synonimiczne i tłumaczenia) i lematyzacją `simplemma`. Wybierany automatycznie. |
 | **Winnowing / odcisk** | Z haszy 5-gramów w każdym oknie 4 kolejnych zachowujemy minimum. Każde wspólne dopasowanie ≥ 8 słów daje wspólny odcisk (MOSS). |
 | **Kandydat** | Dokument bazy lokalnej z ≥ 2 wspólnymi odciskami; przy dużej bazie tylko kandydaci są porównywani dokładnie. |
 | **Embedding zdaniowy** | Wektor znaczenia zdania z modelu sentence-transformers; cosinus ≥ `SEMANTIC_THRESHOLD` (0,8) = parafraza synonimiczna. |
-| **OpenAlex** | Otwarty katalog publikacji naukowych (bez klucza); źródło typu „publikacja naukowa”. |
+| **Plagiat tłumaczeniowy (EN→PL)** | Wykrywanie zdań przetłumaczonych z angielskich źródeł (OpenAlex, opcjonalnie Wikipedia EN) przy użyciu wielojęzycznego modelu `MiniLM`. |
+| **OpenAlex** | Otwarty katalog publikacji naukowych (bez klucza); źródło typu „publikacja naukowa” (preferuje `best_oa_location.pdf_url`). |
 | **Oracle Always Free / A1** | Darmowe zasoby Oracle Cloud; Ampere A1 = maszyny ARM (do 4 OCPU / 24 GB). Główny hosting od v1.2. |
 | **Security List** | Zapora sieci VCN w konsoli Oracle — niezależna od zapory w systemie; obie muszą przepuszczać 80/443. |
 | **sslip.io** | Darmowy DNS: `1-2-3-4.sslip.io` wskazuje na IP 1.2.3.4 — HTTPS bez własnej domeny. |

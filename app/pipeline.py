@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from typing import Callable, Iterable, Protocol
 from urllib.parse import urlsplit
 
@@ -17,7 +17,7 @@ from .services.report import SourceHit, build_report
 from .services.semantic import SEMANTIC_MAX_SOURCES
 from .services.similarity import DocumentIndex, compare
 from .services.textutils import fold
-from .services.web_search import CachedSearcher, RateLimited, SearchError
+from .services.web_search import CachedSearcher, RateLimited, SearchError, normalize_url
 
 log = logging.getLogger("plagcheck.pipeline")
 
@@ -33,19 +33,21 @@ DEFAULT_OPTIONS = {
 }
 
 ARCHIVE_TIME_BUDGET = 45.0  # s na kopie z Internet Archive w jednej analizie
-KIND_BY_PROVIDER = {"wikipedia": "wikipedia", "openalex": "scholar"}
+KIND_BY_PROVIDER = {"wikipedia": "wikipedia", "wikipedia_en": "wikipedia_en", "openalex": "scholar"}
 # Darmowe źródła bez limitu kosztowego — dostają też zapytania słowami kluczowymi.
-KEYWORD_PROVIDERS = {"wikipedia", "openalex"}
+KEYWORD_PROVIDERS = {"wikipedia", "wikipedia_en", "openalex"}
 KEYWORD_HIT_WEIGHT = 0.5  # ogólne trafienia z zapytań bez cudzysłowu ważą mniej przy wyborze stron
 
 # Budżet zapytań zależny od długości pracy (słów na 1 zapytanie) i od tego, co działa w danym źródle:
-#   (słów na zapytanie, udział fraz dokładnych). OpenAlex: abstrakty głównie po angielsku, więc
-#   cytaty z polskiej pracy rzadko trafiają — przewaga słów kluczowych.
+#   (słów na zapytanie, udział fraz dokładnych).
+# OpenAlex i Wikipedia EN: treści głównie po angielsku, więc wyłącznie słowa kluczowe.
 SOURCE_PLAN = {
-    "wikipedia": (40, 0.6),
-    "openalex": (50, 0.3),
+    "wikipedia": (40, 0.5),
+    "wikipedia_en": (60, 0.0),
+    "openalex": (50, 0.0),
 }
-WEB_WORDS_PER_QUERY = 30  # Brave/Serper/SerpAPI: frazy dokładne
+WEB_WORDS_PER_QUERY = 30  # Brave/Serper/SerpAPI: budżet łączny (hybryda 70% frazy + 30% słowa kluczowe)
+WEB_EXACT_SHARE = 0.7
 MIN_QUERIES_PER_SOURCE = 5
 
 
@@ -68,6 +70,34 @@ def normalize_options(raw: dict | None) -> dict:
 
 def _host(url: str) -> str:
     return (urlsplit(url).hostname or "").removeprefix("www.")
+
+
+def _select_ranked(url_hits: dict[str, dict], limit: int) -> list[tuple[str, dict]]:
+    """Wybiera do pobrania `limit` najlepszych stron z gwarancją puli dla wyszukiwarki ogólnej (web).
+
+    Zapobiega wypchnięciu trafień z portali/internetu przez liczne słabe trafienia z Wikipedii/OpenAlex.
+    """
+    if limit <= 0 or not url_hits:
+        return []
+    ordered = sorted(url_hits.items(), key=lambda kv: (-kv[1]["hits"], -len(kv[1]["phrases"])))
+    if len(ordered) <= limit:
+        return ordered
+    web_items = [kv for kv in ordered if kv[1]["provider"].name not in KEYWORD_PROVIDERS]
+    free_items = [kv for kv in ordered if kv[1]["provider"].name in KEYWORD_PROVIDERS]
+    if not web_items or not free_items:
+        return ordered[:limit]
+    web_quota = min(len(web_items), max(1, round(limit * 0.6)))
+    free_quota = min(len(free_items), limit - web_quota)
+    chosen = web_items[:web_quota] + free_items[:free_quota]
+    if len(chosen) < limit:
+        used = {u for u, _ in chosen}
+        for kv in ordered:
+            if kv[0] not in used:
+                chosen.append(kv)
+                if len(chosen) >= limit:
+                    break
+    chosen.sort(key=lambda kv: (-kv[1]["hits"], -len(kv[1]["phrases"])))
+    return chosen[:limit]
 
 
 def _search_all(
@@ -142,13 +172,43 @@ def _search_all(
         return [item for chunk in pool.map(run, searchers) for item in chunk]
 
 
+def _fetch_pages(ranked: list[tuple[str, dict]], time_budget: float, progress: Progress) -> list[str | None]:
+    """Pobiera strony źródłowe równolegle z globalnym limitem czasu i reakcją na zatrzymanie zadania."""
+    if not ranked:
+        return []
+    pages: list[str | None] = [None] * len(ranked)
+    deadline = time.monotonic() + max(5.0, time_budget)
+    pool = ThreadPoolExecutor(max_workers=4)
+    futures = {
+        pool.submit(entry["provider"].fetch_text, entry["url"]): n
+        for n, (_, entry) in enumerate(ranked)
+    }
+    completed = 0
+    try:
+        for fut in as_completed(futures, timeout=max(1.0, deadline - time.monotonic())):
+            idx = futures[fut]
+            try:
+                pages[idx] = fut.result()
+            except Exception:
+                pages[idx] = None
+            completed += 1
+            progress(56 + int(3 * completed / len(ranked)), f"Pobieranie stron ({completed}/{len(ranked)})")
+            if time.monotonic() >= deadline:
+                break
+    except TimeoutError:
+        log.info("Przekroczono budżet czasu pobierania stron (%ss) — pobrano %d/%d", time_budget, completed, len(ranked))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return pages
+
+
 def _archive_fallback(ranked, pages: list, settings: Settings, progress: Progress) -> set[int]:
     """Strony z trafieniem frazy dokładnej, których nie udało się pobrać → Internet Archive.
 
     Portale bywają niedostępne dla programów (blokady, zgoda na cookies), a artykuły znikają;
     kopia w archiwum często zawiera pełny tekst. Uzupełnia `pages` w miejscu."""
     missing = [
-        n for n, ((url, entry), page) in enumerate(zip(ranked, pages))
+        n for n, ((_, entry), page) in enumerate(zip(ranked, pages))
         if not page and entry["phrases"] and entry["provider"].name not in KEYWORD_PROVIDERS
         and hasattr(entry["provider"], "fetch_archived")
     ][: max(0, settings.archive_max_pages)]
@@ -156,7 +216,7 @@ def _archive_fallback(ranked, pages: list, settings: Settings, progress: Progres
         return set()
     progress(59, f"Kopie stron z Internet Archive ({len(missing)})")
     pool = ThreadPoolExecutor(max_workers=3)
-    futures = {pool.submit(ranked[n][1]["provider"].fetch_archived, ranked[n][0]): n for n in missing}
+    futures = {pool.submit(ranked[n][1]["provider"].fetch_archived, ranked[n][1]["url"]): n for n in missing}
     # Archiwum bywa wolne — po ARCHIVE_TIME_BUDGET s idziemy dalej z tym, co już przyszło.
     done, _ = wait(futures, timeout=ARCHIVE_TIME_BUDGET)
     pool.shutdown(wait=False, cancel_futures=True)
@@ -217,13 +277,13 @@ def run_analysis(
     phrase_rows = [{"text": p.text, "google_url": p.google_url, "found": False, "hits": 0} for p in phrases]
     keyword_queries = (
         # te same zdania mogą dostać oba typy zapytań: cytat znajduje kopię, słowa kluczowe — parafrazę
-        generate_keyword_queries(doc, settings.keyword_queries)
+        generate_keyword_queries(doc, max(settings.keyword_queries, settings.openalex_max_queries))
         if web_enabled else []
     )
     sources: list[SourceHit] = []
     search_info = {
         "providers": [s.provider.name for s in searchers] if web_enabled else [],
-        "queries_sent": 0, "cache_hits": 0, "pages_fetched": 0, "keyword_queries": len(keyword_queries),
+        "queries_sent": 0, "cache_hits": 0, "pages_fetched": 0, "keyword_queries": 0,
         "semantic": getattr(encoder, "name", None),
     }
 
@@ -243,18 +303,31 @@ def run_analysis(
             keywords = list(keyword_queries) if (name in KEYWORD_PROVIDERS or settings.keyword_queries_web) else []
             if name in SOURCE_PLAN:
                 per_query, exact_share = SOURCE_PLAN[name]
-                cap = settings.wikipedia_max_queries if name == "wikipedia" else settings.openalex_max_queries
+                cap = settings.wikipedia_max_queries if name.startswith("wikipedia") else settings.openalex_max_queries
                 total = query_budget(words, per_query, cap)
-                n_exact = min(len(exact), round(total * exact_share))
+                n_exact = min(len(exact), round(total * exact_share)) if exact_share > 0 else 0
                 exact = _spread(exact, n_exact, lambda kp: kp[1].score)
                 keywords = _spread(keywords, total - len(exact), lambda q: q.score)
             else:
-                exact = _spread(exact, query_budget(words, WEB_WORDS_PER_QUERY, settings.max_web_queries),
-                                lambda kp: kp[1].score)
-                keywords = _spread(keywords, settings.keyword_queries, lambda q: q.score)
+                total = query_budget(words, WEB_WORDS_PER_QUERY, settings.max_web_queries)
+                if settings.keyword_queries_web and keywords:
+                    n_exact = min(len(exact), max(1, round(total * WEB_EXACT_SHARE)))
+                    exact = _spread(exact, n_exact, lambda kp: kp[1].score)
+                    exact_sents = {p.sentence for _, p in exact}
+                    # Preferuj zdania bez dokładnej frazy, a jeśli brakuje — uzupełnij z pozostałych
+                    kw_other = [q for q in keywords if q.sentence not in exact_sents]
+                    n_kw = min(settings.keyword_queries, max(0, total - len(exact)))
+                    kw_pool = kw_other if len(kw_other) >= n_kw else keywords
+                    keywords = _spread(kw_pool, n_kw, lambda q: q.score)
+                else:
+                    exact = _spread(exact, total, lambda kp: kp[1].score)
+                    keywords = []
             plan: list[tuple[str, int | None]] = [(p.query, k) for k, p in exact]
             plan += [(q.query, None) for q in keywords]
             plans[id(s)] = plan
+        search_info["keyword_queries"] = sum(
+            1 for plan in plans.values() for _, idx in plan if idx is None
+        )
         source_stats: dict = {}
         search_info["sources"] = source_stats
         for searcher, k, results in _search_all(
@@ -262,8 +335,10 @@ def run_analysis(
         ):
             folded_phrase = fold(phrases[k].text) if k is not None else None
             for r in results:
+                norm_key = normalize_url(r.url)
                 entry = url_hits.setdefault(
-                    r.url, {"title": r.title, "hits": 0.0, "snippets": [], "phrases": set(), "provider": searcher.provider}
+                    norm_key,
+                    {"url": r.url, "title": r.title, "hits": 0.0, "snippets": [], "phrases": set(), "provider": searcher.provider},
                 )
                 entry["snippets"].append(r.snippet)
                 if k is None:
@@ -278,13 +353,13 @@ def run_analysis(
         search_info["queries_sent"] = sum(s.queries_sent for s in searchers)
         search_info["cache_hits"] = sum(s.cache_hits for s in searchers)
 
-        ranked = sorted(url_hits.items(), key=lambda kv: -kv[1]["hits"])[: settings.max_pages_fetched]
-        progress(58, f"Pobieranie {len(ranked)} stron źródłowych")
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            pages = list(pool.map(lambda kv: kv[1]["provider"].fetch_text(kv[0]), ranked))
+        ranked = _select_ranked(url_hits, settings.max_pages_fetched)
+        progress(56, f"Pobieranie {len(ranked)} stron źródłowych")
+        pages = _fetch_pages(ranked, settings.fetch_time_budget, progress)
         archived = _archive_fallback(ranked, pages, settings, progress)
         search_info["pages_archived"] = len(archived)
-        for n, ((url, entry), page_text) in enumerate(zip(ranked, pages)):
+        for n, ((_, entry), page_text) in enumerate(zip(ranked, pages)):
+            url = entry["url"]
             progress(60 + int(25 * n / max(1, len(ranked))), f"Porównanie ze źródłami ({n + 1}/{len(ranked)})")
             # Fragmenty z wyników wyszukiwania dokładamy zawsze: gdy strona schowała artykuł
             # (skrypty, zgoda na cookies, paywall), snippet z wyszukaną frazą bywa jedynym dowodem.
@@ -305,6 +380,7 @@ def run_analysis(
                     len(sources) + 1, KIND_BY_PROVIDER.get(entry["provider"].name, "web"),
                     entry["title"] or _host(url), url, result.exact_tokens, result.paraphrase_sentences,
                     len(entry["phrases"]), result.semantic_sentences, via,
+                    result.exact_excerpts, result.cross_lingual_sentences,
                 )
             )
             for k in entry["phrases"]:
@@ -323,12 +399,16 @@ def run_analysis(
         checked = 0
         for ref in refs:
             checked += 1
+            progress(min(91, 86 + checked // 5), f"Porównanie z bazą lokalną ({checked})")
             kw = compare_kw if checked <= SEMANTIC_MAX_SOURCES else {**compare_kw, "encoder": None}
             result = compare(index, ref["text"], **kw)
             if not result.is_empty:
                 sources.append(
-                    SourceHit(len(sources) + 1, "local", ref["name"], None, result.exact_tokens,
-                              result.paraphrase_sentences, 0, result.semantic_sentences)
+                    SourceHit(
+                        len(sources) + 1, "local", ref["name"], None, result.exact_tokens,
+                        result.paraphrase_sentences, 0, result.semantic_sentences, None,
+                        result.exact_excerpts, result.cross_lingual_sentences,
+                    )
                 )
         search_info["local_documents"] = checked
         search_info["local_mode"] = mode
@@ -342,7 +422,7 @@ def run_analysis(
     ai = None
     if options["ai"]:
         progress(92, "Analiza cech tekstu AI")
-        ai = detect_ai(doc)
+        ai = detect_ai(doc, encoder=encoder)
 
     progress(95, "Generowanie raportu")
     return build_report(

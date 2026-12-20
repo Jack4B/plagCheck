@@ -187,7 +187,10 @@ def test_throttle_slows_down_on_429_and_recovers():
         throttle.reward(host)
     assert throttle.interval(host) == 0.5  # wróciło do tempa bazowego
     throttle.penalize("example.com")
-    assert throttle.interval("example.com") == 0.0  # hosty bez limitu nie są spowalniane
+    assert throttle.interval("example.com") == web_search.DEFAULT_PENALTY_GAP  # nieznane hosty też zwalniają po 429
+    for _ in range(20 * 15):
+        throttle.reward("example.com")
+    assert throttle.interval("example.com") == 0.0  # i wracają do braku limitu po udanych żądaniach
 
 
 def test_user_agent_contact_only_when_user_sets_it(monkeypatch):

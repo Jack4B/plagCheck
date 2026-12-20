@@ -81,15 +81,43 @@ def _rule_stem(word: str) -> str:
     return word
 
 
+_EN_STOPWORDS = frozenset(
+    """
+    the and for that with this from are was were have has had not but you your they their
+    them its into about which when where what who will would can could should may might
+    been being more most some such than then also very only between through during before
+    after above below under over again further once here there all any both each few many
+    other own same because while however therefore although since these those
+    """.split()
+)
+
+
+def detect_lang(folded_words: list[str]) -> str:
+    """Lekka detekcja języka (pl | en | other) na podstawie stop-słów (zero zależności)."""
+    if not folded_words:
+        return "other"
+    sample = folded_words[:400]
+    pl_hits = sum(1 for w in sample if w in STOPWORDS)
+    en_hits = sum(1 for w in sample if w in _EN_STOPWORDS)
+    if pl_hits == 0 and en_hits == 0:
+        return "other"
+    if pl_hits >= en_hits * 1.4 and pl_hits >= 3:
+        return "pl"
+    if en_hits >= pl_hits * 1.4 and en_hits >= 3:
+        return "en"
+    return "pl" if pl_hits >= en_hits else "en"
+
+
 @lru_cache(maxsize=1)
 def _lemmatizer():
-    if os.environ.get("LEMMATIZER", "").lower() != "simplemma":
+    mode = os.environ.get("LEMMATIZER", "auto").strip().lower()
+    if mode in ("rule", "none", "off", "0"):
         return None
-    try:  # pragma: no cover - opcjonalna zależność
+    try:  # pragma: no cover - opcjonalna zależność (profil full)
         import simplemma
 
         return lambda w: simplemma.lemmatize(w, lang="pl")
-    except Exception:  # pragma: no cover
+    except Exception:
         return None
 
 

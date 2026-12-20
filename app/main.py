@@ -37,6 +37,12 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
     _maybe_housekeeping()
+    # Gdy ustawiono ACCESS_KEY, nie wystawiamy publicznie dokumentacji OpenAPI bez autoryzacji.
+    if request.url.path in ("/api/docs", "/api/openapi.json") and get_settings().access_key:
+        key = get_settings().access_key
+        given = request.headers.get("X-Access-Key") or ""
+        if not hmac.compare_digest(given.encode(), key.encode()):
+            return JSONResponse({"detail": "Wymagany klucz dostępu."}, status_code=401)
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -75,13 +81,90 @@ def _maybe_housekeeping() -> None:
         _housekeeping_lock.release()
 
 
+# ------------------------------------------------------------------ rate limit
+
+
+class _SlidingLimiter:
+    """Prosty, lekki limiter okna przesuwnego w pamięci (bez Redisa — działa na CT8 i Oracle)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._hits: dict[str, list[float]] = {}
+
+    def record(self, key: str, limit: int, window_sec: float) -> bool:
+        """Zapisuje zdarzenie; zwraca False, gdy przekroczono `limit` w ostatnich `window_sec`."""
+        if limit <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            bucket = [t for t in self._hits.get(key, ()) if t > cutoff]
+            if len(bucket) >= limit:
+                self._hits[key] = bucket
+                return False
+            bucket.append(now)
+            self._hits[key] = bucket
+            if len(self._hits) > 2000:  # ochrona przed rozrostem pamięci
+                self._hits = {k: v for k, v in self._hits.items() if v and v[-1] > cutoff}
+            return True
+
+    def count(self, key: str, window_sec: float) -> int:
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            bucket = [t for t in self._hits.get(key, ()) if t > cutoff]
+            if bucket:
+                self._hits[key] = bucket
+            else:
+                self._hits.pop(key, None)
+            return len(bucket)
+
+    def clear(self, key: str | None = None) -> None:
+        with self._lock:
+            if key is None:
+                self._hits.clear()
+            else:
+                self._hits.pop(key, None)
+
+
+_check_limiter = _SlidingLimiter()
+_auth_fail_limiter = _SlidingLimiter()
+AUTH_FAIL_LIMIT = 15
+AUTH_FAIL_WINDOW = 300.0
+
+
+def _client_ip(request: Request) -> str:
+    return (request.client.host if request.client else "") or "unknown"
+
+
 # ------------------------------------------------------------------ zależności
 
 
-def require_access(x_access_key: str | None = Header(None)) -> None:
+def _check_mobile_token(x_mobile_token: str | None) -> None:
+    """W trybie APK (działający serwer na 127.0.0.1) chroni API przed innymi aplikacjami na telefonie."""
+    from . import mobile
+
+    expected = mobile.get_session_token()
+    if expected and not (x_mobile_token and hmac.compare_digest(x_mobile_token.encode(), expected.encode())):
+        raise HTTPException(401, "Wymagany token sesji aplikacji.")
+
+
+def require_access(
+    request: Request,
+    x_access_key: str | None = Header(None),
+    x_mobile_token: str | None = Header(None),
+) -> None:
+    _check_mobile_token(x_mobile_token)
     key = get_settings().access_key
-    if key and not (x_access_key and hmac.compare_digest(x_access_key.encode(), key.encode())):
+    if not key:
+        return
+    ip = _client_ip(request)
+    if _auth_fail_limiter.count(ip, AUTH_FAIL_WINDOW) >= AUTH_FAIL_LIMIT:
+        raise HTTPException(429, "Zbyt wiele nieudanych prób logowania. Odczekaj kilka minut.")
+    if not (x_access_key and hmac.compare_digest(x_access_key.encode(), key.encode())):
+        _auth_fail_limiter.record(ip, AUTH_FAIL_LIMIT + 1, AUTH_FAIL_WINDOW)
         raise HTTPException(401, "Wymagany klucz dostępu.")
+    _auth_fail_limiter.clear(ip)
 
 
 MOBILE_OWNER = "device-owner-mobile"
@@ -156,12 +239,19 @@ def health():
 
 @app.post("/api/check", dependencies=[Depends(require_access)])
 async def create_check(
+    request: Request,
     file: UploadFile | None = File(None),
     text: str | None = Form(None),
     options: str | None = Form(None),
     owner: str = Depends(owner_token),
 ):
     settings = get_settings()
+    limit = settings.rate_limit_checks_per_hour
+    if limit > 0:
+        ip_key = f"ip:{_client_ip(request)}"
+        owner_key = f"owner:{owner}"
+        if not _check_limiter.record(owner_key, limit, 3600.0) or not _check_limiter.record(ip_key, limit * 2, 3600.0):
+            raise HTTPException(429, f"Przekroczono limit {limit} sprawdzeń na godzinę. Spróbuj później.")
     try:
         opts = normalize_options(json.loads(options) if options else None)
     except (ValueError, TypeError):
@@ -295,9 +385,10 @@ def remove_ref(ref_id: int, owner: str = Depends(owner_token)):
 # ------------------------------------------------------- ustawienia (tylko APK)
 
 
-def require_mobile() -> None:
+def require_mobile(x_mobile_token: str | None = Header(None)) -> None:
     if not get_settings().mobile_mode:
         raise HTTPException(404, "Ustawienia w aplikacji są dostępne tylko w wersji na telefon.")
+    _check_mobile_token(x_mobile_token)
 
 
 @app.get("/api/settings", dependencies=[Depends(require_mobile)])

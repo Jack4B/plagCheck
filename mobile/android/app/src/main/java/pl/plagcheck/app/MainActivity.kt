@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var loading: View
     private lateinit var loadingText: TextView
     private var baseUrl: String = ""
+    private var sessionToken: String = ""
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private val worker = Executors.newSingleThreadExecutor()
 
@@ -106,9 +107,9 @@ class MainActivity : AppCompatActivity() {
                 val modelDir = prepareModel()
                 if (!Python.isStarted()) Python.start(AndroidPlatform(this))
                 val dataDir = File(filesDir, "data").apply { mkdirs() }
-                val port = Python.getInstance().getModule("app.mobile")
-                    .callAttr("start", dataDir.absolutePath, modelDir?.absolutePath ?: "")
-                    .toInt()
+                val mod = Python.getInstance().getModule("app.mobile")
+                val port = mod.callAttr("start", dataDir.absolutePath, modelDir?.absolutePath ?: "").toInt()
+                sessionToken = mod.callAttr("get_session_token").toString()
                 baseUrl = "http://127.0.0.1:$port"
                 val clearCache = webCacheIsStale()
                 runOnUiThread {
@@ -166,7 +167,7 @@ class MainActivity : AppCompatActivity() {
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url.toString()
-                if (baseUrl.isNotEmpty() && url.startsWith(baseUrl)) return false
+                if (baseUrl.isNotEmpty() && (url == baseUrl || url.startsWith("$baseUrl/"))) return false
                 // Linki do źródeł, Google, mailto — w przeglądarce / aplikacji systemowej.
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, request.url))
@@ -195,6 +196,9 @@ class MainActivity : AppCompatActivity() {
 
     /** Funkcje dostępne z JavaScriptu jako window.AndroidBridge. */
     inner class Bridge {
+        @JavascriptInterface
+        fun getSessionToken(): String = sessionToken
+
         @JavascriptInterface
         fun saveFile(name: String, mime: String, content: String): String {
             val safe = name.replace(Regex("[^A-Za-z0-9._ -]"), "_").take(120)

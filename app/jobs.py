@@ -33,8 +33,21 @@ def _progress(job_id: str):
             raise JobCancelled(job_id)
     return report
 
-# Liczba równoległych analiz: 2 na CT8 (RAM), więcej na Oracle (MAX_CONCURRENT_JOBS).
-_slots = threading.BoundedSemaphore(get_settings().max_concurrent_jobs)
+# Liczba równoległych analiz: 2 na CT8 (RAM), więcej na Oracle (MAX_CONCURRENT_JOBS), 1 na telefonie.
+_slots_lock = threading.Lock()
+_slots: threading.BoundedSemaphore | None = None
+_slots_limit: int = 0
+
+
+def _get_slots() -> threading.BoundedSemaphore:
+    global _slots, _slots_limit
+    limit = get_settings().max_concurrent_jobs
+    with _slots_lock:
+        if _slots is None or _slots_limit != limit:
+            _slots = threading.BoundedSemaphore(limit)
+            _slots_limit = limit
+        return _slots
+
 
 # Wstrzykiwalne fabryki (testy podmieniają je na fałszywe).
 providers_factory = build_providers
@@ -72,7 +85,7 @@ class DbReferenceSource:
 
 def run_job(job_id: str) -> bool:
     """Wykonuje zadanie, jeśli uda się je przejąć. Zwraca True, gdy je wykonał."""
-    with _slots:
+    with _get_slots():
         job = db.claim_job(job_id)
         if job is None:
             return False

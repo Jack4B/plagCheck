@@ -19,7 +19,13 @@ DISCLAIMER = (
 
 LABEL_NONE, LABEL_EXACT, LABEL_PARA, LABEL_EXCLUDED = 0, 1, 2, 3
 LABEL_NAMES = {LABEL_NONE: "plain", LABEL_EXACT: "exact", LABEL_PARA: "paraphrase", LABEL_EXCLUDED: "excluded"}
-KIND_LABELS = {"web": "internet", "wikipedia": "Wikipedia", "scholar": "publikacja naukowa", "local": "baza lokalna"}
+KIND_LABELS = {
+    "web": "internet",
+    "wikipedia": "Wikipedia",
+    "wikipedia_en": "Wikipedia (EN)",
+    "scholar": "publikacja naukowa",
+    "local": "baza lokalna",
+}
 EXCLUDED_NAMES = {
     "quote": "cytat",
     "bibliography": "bibliografia",
@@ -31,7 +37,7 @@ EXCLUDED_NAMES = {
 @dataclass
 class SourceHit:
     id: int
-    kind: str  # web | local | wikipedia
+    kind: str  # web | local | wikipedia | wikipedia_en | scholar
     title: str
     url: str | None
     exact_tokens: set[int] = field(default_factory=set)
@@ -39,6 +45,8 @@ class SourceHit:
     queries_matched: int = 0
     semantic: set[int] = field(default_factory=set)
     via: str | None = None  # "archive" = kopia z Internet Archive, "snippet" = tylko fragmenty z wyszukiwarki
+    exact_excerpts: dict[int, str] = field(default_factory=dict)  # sent_idx -> fragment źródła
+    cross_lingual: set[int] = field(default_factory=set)  # zdania wykryte jako możliwe tłumaczenie (EN→PL)
 
 
 def _token_labels(doc: Document, sources: list[SourceHit]):
@@ -65,48 +73,91 @@ def _token_labels(doc: Document, sources: list[SourceHit]):
     return labels, owner
 
 
-def _segments(doc: Document, labels, owner, chunks: list[dict]) -> list[dict]:
+def _segments(doc: Document, labels, owner, chunks: list[dict], id_map: dict[int, int]) -> list[dict]:
+    """Buduje segmenty raportu na przedziałach tokenów i chunków AI (O(N_tokenów) zamiast znak-po-znaku)."""
     text = doc.text
     n_chars = len(text)
-    c_label = bytearray(n_chars)
-    c_owner = array("i", [0]) * n_chars
-    c_chunk = array("i", [-1]) * n_chars
-    c_reason = bytearray(n_chars)
-    reason_codes = {None: 0, "quote": 1, "bibliography": 2, "toc": 3, "legal": 4}
-    reason_names = {v: k for k, v in reason_codes.items()}
+    if n_chars == 0:
+        return []
     tokens = doc.tokens
-    for i, t in enumerate(tokens):
-        lab, own = labels[i], owner[i]
-        end = t.end
-        # przerwa do następnego tokenu dziedziczy etykietę, jeśli sąsiad ma tę samą
-        if i + 1 < len(tokens) and labels[i + 1] == lab and owner[i + 1] == own and lab != LABEL_NONE:
-            gap = text[t.end:tokens[i + 1].start]
-            if "\n" not in gap:
-                end = tokens[i + 1].start
-        for c in range(t.start, end):
-            c_label[c] = lab
-            c_owner[c] = own
-            c_reason[c] = reason_codes.get(t.excluded, 0)
-    for ch in chunks:
-        for c in range(ch["start"], min(ch["end"], n_chars)):
-            c_chunk[c] = ch["index"]
 
-    segments = []
-    start = 0
-    for c in range(1, n_chars + 1):
-        if c == n_chars or (
-            c_label[c] != c_label[start] or c_owner[c] != c_owner[start] or c_chunk[c] != c_chunk[start]
-        ):
-            seg = {
-                "text": text[start:c],
-                "type": LABEL_NAMES[c_label[start]],
-                "source": c_owner[start] or None,
-                "chunk": c_chunk[start] if c_chunk[start] >= 0 else None,
-            }
-            if c_label[start] == LABEL_EXCLUDED:
-                seg["reason"] = EXCLUDED_NAMES.get(reason_names.get(c_reason[start]), "wyłączone")
-            segments.append(seg)
-            start = c
+    # 1. Przedziały oznaczone z tokenów: (start, end, label, owner_id, reason, sentence_idx)
+    runs: list[tuple[int, int, int, int, str | None, int | None]] = []
+    for i, t in enumerate(tokens):
+        lab = labels[i]
+        if lab == LABEL_NONE:
+            continue
+        own = id_map.get(owner[i], 0) if owner[i] else 0
+        if lab in (LABEL_EXACT, LABEL_PARA) and own == 0:
+            continue
+        end = t.end
+        if i + 1 < len(tokens):
+            nlab = labels[i + 1]
+            nown = id_map.get(owner[i + 1], 0) if owner[i + 1] else 0
+            if nlab == lab and nown == own and (lab != LABEL_EXCLUDED or tokens[i + 1].excluded == t.excluded):
+                gap = text[t.end:tokens[i + 1].start]
+                if "\n" not in gap:
+                    end = tokens[i + 1].start
+        sent_idx = t.sentence if lab in (LABEL_EXACT, LABEL_PARA) and t.sentence >= 0 else None
+        reason = t.excluded if lab == LABEL_EXCLUDED else None
+        if runs and runs[-1][1] == t.start and runs[-1][2:] == (lab, own, reason, sent_idx):
+            prev = runs[-1]
+            runs[-1] = (prev[0], end, lab, own, reason, sent_idx)
+        else:
+            runs.append((t.start, end, lab, own, reason, sent_idx))
+
+    # 2. Granice przedziałów: połączenie końców runów + granic chunków AI.
+    chunk_spans = sorted((max(0, ch["start"]), min(n_chars, ch["end"]), ch["index"]) for ch in chunks if ch["start"] < ch["end"])
+    cuts = {0, n_chars}
+    for a, b, *_ in runs:
+        cuts.add(a)
+        cuts.add(b)
+    for a, b, _ in chunk_spans:
+        cuts.add(a)
+        cuts.add(b)
+    points = sorted(cuts)
+
+    # 3. Szybkie scalenie posortowanych przedziałów.
+    segments: list[dict] = []
+    ri, ci = 0, 0
+    for p_idx in range(len(points) - 1):
+        a, b = points[p_idx], points[p_idx + 1]
+        if a >= b:
+            continue
+        while ri < len(runs) and runs[ri][1] <= a:
+            ri += 1
+        while ci < len(chunk_spans) and chunk_spans[ci][1] <= a:
+            ci += 1
+        if ri < len(runs) and runs[ri][0] <= a < runs[ri][1]:
+            _, _, lab, own, reason, sent_idx = runs[ri]
+        else:
+            lab, own, reason, sent_idx = LABEL_NONE, 0, None, None
+        ch_idx = chunk_spans[ci][2] if ci < len(chunk_spans) and chunk_spans[ci][0] <= a < chunk_spans[ci][1] else None
+
+        # Łącz sąsiednie identyczne segmenty (np. czysty tekst między runami w tym samym chunku)
+        if segments:
+            prev = segments[-1]
+            if (
+                prev["type"] == LABEL_NAMES[lab]
+                and prev["source"] == (own or None)
+                and prev["chunk"] == ch_idx
+                and prev.get("sentence") == sent_idx
+                and prev.get("reason") == (EXCLUDED_NAMES.get(reason, "wyłączone") if lab == LABEL_EXCLUDED else None)
+            ):
+                prev["text"] += text[a:b]
+                continue
+
+        seg: dict = {
+            "text": text[a:b],
+            "type": LABEL_NAMES[lab],
+            "source": own or None,
+            "chunk": ch_idx,
+        }
+        if sent_idx is not None:
+            seg["sentence"] = sent_idx
+        if lab == LABEL_EXCLUDED:
+            seg["reason"] = EXCLUDED_NAMES.get(reason, "wyłączone")
+        segments.append(seg)
     return segments
 
 
@@ -127,42 +178,62 @@ def build_report(
     para = sum(1 for lab in labels if lab == LABEL_PARA)
     pct = lambda k: round(100.0 * k / eligible, 1) if eligible else 0.0  # noqa: E731
 
-    source_rows = []
+    raw_rows: list[tuple[SourceHit, dict]] = []
     for src in sources:
         assigned = sum(1 for i, o in enumerate(owner) if o == src.id and labels[i] in (LABEL_EXACT, LABEL_PARA))
         total_exact = sum(1 for i in src.exact_tokens if doc.tokens[i].excluded is None)
         if assigned == 0 and total_exact == 0:
             continue
-        source_rows.append(
-            {
-                "id": src.id,
-                "kind": src.kind,
-                "title": src.title or src.url or "Źródło",
-                "url": src.url,
-                "percent": pct(assigned),
-                "matched_words": total_exact,
-                "paraphrases": len(src.paraphrases),
-                "queries_matched": src.queries_matched,
-                "via": src.via,
-            }
+        raw_rows.append(
+            (
+                src,
+                {
+                    "id": src.id,
+                    "kind": src.kind,
+                    "title": src.title or src.url or "Źródło",
+                    "url": src.url,
+                    "percent": pct(assigned),
+                    "assigned_words": assigned,
+                    "matched_words": total_exact,
+                    "paraphrases": len(src.paraphrases),
+                    "queries_matched": src.queries_matched,
+                    "via": src.via,
+                    "cross_lingual": bool(src.cross_lingual),
+                },
+            )
         )
-    source_rows.sort(key=lambda r: -r["percent"])
+    # Sortowanie malejąco po udziale i spójna renumeracja 1..N (brak luk i pomieszanych numerów).
+    raw_rows.sort(key=lambda pair: (-pair[1]["percent"], -pair[1]["matched_words"], -pair[1]["paraphrases"]))
+    id_map: dict[int, int] = {}
+    source_rows: list[dict] = []
+    kept_sources: list[SourceHit] = []
+    for new_id, (src, row) in enumerate(raw_rows, start=1):
+        id_map[src.id] = new_id
+        row["id"] = new_id
+        source_rows.append(row)
+        kept_sources.append(src)
 
     paraphrase_details = []
-    for src in sources:
+    exact_excerpts: dict[str, str] = {}
+    for src in kept_sources:
+        nid = id_map[src.id]
         for s_idx, (score, excerpt) in sorted(src.paraphrases.items()):
+            method = "cross_lingual" if s_idx in src.cross_lingual else ("semantic" if s_idx in src.semantic else "tfidf")
             paraphrase_details.append(
                 {
-                    "source": src.id,
-                    "method": "semantic" if s_idx in src.semantic else "tfidf",
+                    "source": nid,
+                    "sentence_index": s_idx,
+                    "method": method,
                     "score": score,
                     "sentence": " ".join(doc.sentence_text(doc.sentences[s_idx]).split())[:400],
                     "source_excerpt": excerpt,
                 }
             )
+        for s_idx, excerpt in src.exact_excerpts.items():
+            exact_excerpts[f"{nid}:{s_idx}"] = excerpt
 
     chunks = (ai or {}).get("chunks") or []
-    segments = _segments(doc, labels, owner, chunks)
+    segments = _segments(doc, labels, owner, chunks, id_map)
     total_words = len(doc.tokens)
     return {
         "version": __version__,
@@ -184,6 +255,7 @@ def build_report(
         },
         "sources": source_rows,
         "paraphrases": paraphrase_details[:200],
+        "exact_excerpts": exact_excerpts,
         "segments": segments,
         "phrases": phrases,
         "ai": ai,
@@ -198,16 +270,19 @@ def build_report(
 
 
 _HTML_CSS = """
-body{font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#1d2230;max-width:960px;margin:24px auto;padding:0 16px}
-h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px;border-bottom:1px solid #dde1ea;padding-bottom:4px}
-.muted{color:#5d6577;font-size:13px}.kpis{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0}
-.kpi{border:1px solid #dde1ea;border-radius:10px;padding:10px 14px;min-width:150px}.kpi b{display:block;font-size:24px}
-table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #eceff4;padding:6px;text-align:left;vertical-align:top}
-.doc{white-space:pre-wrap;border:1px solid #dde1ea;border-radius:10px;padding:16px;font-size:14px}
-mark.exact{background:#ffd6d1;color:inherit}mark.paraphrase{background:#ffeab8;color:inherit}
-span.excluded{color:#8a90a0;text-decoration:line-through;text-decoration-color:#c5c9d3}
-sup{font-size:10px;color:#a1352a;font-weight:600}.disclaimer{background:#f4f6fa;border-left:4px solid #5b6b8c;padding:10px 14px;font-size:13px}
-@media print{body{margin:0}.doc{border:none;padding:0}a{color:inherit}}
+:root{--bg:#fff;--fg:#1d2230;--muted:#5d6577;--border:#dde1ea;--surface:#f4f6fa;--exact:#ffd6d1;--para:#ffeab8;--sup:#a1352a}
+@media (prefers-color-scheme:dark){:root{--bg:#12151c;--fg:#e6e8ee;--muted:#9aa2b5;--border:#2e3444;--surface:#1a1e27;--exact:#5b2621;--para:#4d3a10;--sup:#ff8a7a}}
+body{font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);max-width:960px;margin:24px auto;padding:0 16px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px;border-bottom:1px solid var(--border);padding-bottom:4px}
+a{color:inherit}.muted{color:var(--muted);font-size:13px}.kpis{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0}
+.kpi{border:1px solid var(--border);border-radius:10px;padding:10px 14px;min-width:150px}.kpi b{display:block;font-size:24px}
+table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid var(--border);padding:6px;text-align:left;vertical-align:top}
+.doc{white-space:pre-wrap;border:1px solid var(--border);border-radius:10px;padding:16px;font-size:14px}
+mark.exact{background:var(--exact);color:inherit}mark.paraphrase{background:var(--para);color:inherit}
+span.excluded{color:var(--muted);text-decoration:line-through;text-decoration-color:var(--border)}
+sup{font-size:10px;color:var(--sup);font-weight:600}.disclaimer{background:var(--surface);border-left:4px solid #5b6b8c;padding:10px 14px;font-size:13px}
+.para-item{border-bottom:1px solid var(--border);padding:8px 0;font-size:13px}
+@media print{:root{--bg:#fff;--fg:#000;--muted:#444;--border:#ccc;--surface:#f4f4f4;--exact:#ffd6d1;--para:#ffeab8;--sup:#a1352a}body{margin:0}.doc{border:none;padding:0}a{color:inherit}}
 """
 
 
@@ -218,6 +293,12 @@ def _pct(value) -> str:
 VIA_LABELS = {
     "archive": "kopia z Internet Archive",
     "snippet": "tylko fragment z wyników wyszukiwania",
+}
+
+METHOD_LABELS = {
+    "tfidf": "leksykalna",
+    "semantic": "znaczeniowa (synonimy)",
+    "cross_lingual": "możliwe tłumaczenie (EN→PL)",
 }
 
 
@@ -247,6 +328,8 @@ def report_to_html(report: dict) -> str:
             link = f"<a href='{e(s['url'])}'>{e(s['title'])}</a><br><span class='muted'>{e(s['url'])}</span>" if s["url"] else e(s["title"])
             if s.get("via"):
                 link += f"<br><span class='muted'>{e(VIA_LABELS.get(s['via'], s['via']))}</span>"
+            if s.get("cross_lingual"):
+                link += "<br><span class='muted'>możliwe tłumaczenie (EN→PL)</span>"
             parts.append(
                 f"<tr><td>{s['id']}</td><td>{link} <span class='muted'>({e(KIND_LABELS.get(s['kind'], s['kind']))})</span></td>"
                 f"<td>{_pct(s['percent'])}</td><td>{s['matched_words']}</td><td>{s['paraphrases']}</td></tr>"
@@ -254,6 +337,16 @@ def report_to_html(report: dict) -> str:
         parts.append("</table>")
     else:
         parts.append("<p class='muted'>Nie znaleziono pasujących źródeł.</p>")
+
+    if report.get("paraphrases"):
+        parts.append("<h2>Wykryte parafrazy</h2>")
+        for p in report["paraphrases"][:50]:
+            mlab = METHOD_LABELS.get(p.get("method", "tfidf"), p.get("method", ""))
+            parts.append(
+                f"<div class='para-item'><div class='muted'>Źródło [{p['source']}] · podobieństwo {round(p['score'] * 100)}% · {e(mlab)}</div>"
+                f"<div><b>Twój tekst:</b> „{e(p['sentence'])}”</div>"
+                f"<div class='muted'><b>Źródło:</b> „{e(p['source_excerpt'])}”</div></div>"
+            )
 
     if ai.get("percent") is not None:
         parts.append("<h2>Sygnały AI</h2><ul>")

@@ -40,6 +40,8 @@ class UnigramTokenizer:
         self.max_piece = min(32, max(len(p) for p in pieces if p))
         self.unk_score = float(np.min(self.scores)) - 10.0
         self.specials = {i for i in (unk_id, bos_id, eos_id, pad_id)}
+        self._cache: dict[str, list[int]] = {}
+        self._cache_limit = 16_384
 
     @staticmethod
     def normalize(text: str) -> str:
@@ -48,6 +50,9 @@ class UnigramTokenizer:
         return " ".join(text.split())
 
     def _viterbi(self, word: str) -> list[int]:
+        cached = self._cache.get(word)
+        if cached is not None:
+            return cached
         n = len(word)
         best = [-math.inf] * (n + 1)
         back: list[tuple[int, int]] = [(0, -1)] * (n + 1)
@@ -77,6 +82,9 @@ class UnigramTokenizer:
             if i == self.unk_id and fused and fused[-1] == self.unk_id:
                 continue
             fused.append(i)
+        if len(self._cache) >= self._cache_limit:
+            self._cache.clear()
+        self._cache[word] = fused
         return fused
 
     def encode(self, text: str, max_len: int) -> list[int]:

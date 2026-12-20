@@ -7,6 +7,7 @@ na cały dokument, żeby nie odpytywać tylko wstępu.
 """
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass
 from urllib.parse import quote_plus
@@ -32,6 +33,7 @@ ACADEMIC_BOILERPLATE = [
     "w związku z powyższym",
 ]
 _BOILERPLATE_FOLDED = [fold(p) for p in ACADEMIC_BOILERPLATE]
+_INNER_PUNCT_RE = re.compile(r"[,;:()\[\]—–„”«»\"]")
 
 
 @dataclass
@@ -44,20 +46,23 @@ class Phrase:
 
     @property
     def query(self) -> str:
-        return f'"{self.text}"'
+        clean = self.text.replace('"', "").replace("„", "").replace("”", "").strip()
+        return f'"{clean}"'
 
     @property
     def google_url(self) -> str:
         return "https://www.google.com/search?q=" + quote_plus(self.query)
 
 
-def _window_score(tokens) -> float:
+def _window_score(tokens, raw_text: str = "") -> float:
     content = [t for t in tokens if t.excluded is None and is_content_word(t.folded)]
     if not tokens or any(t.excluded for t in tokens):
         return -1.0
     digits = sum(1 for t in tokens if any(ch.isdigit() for ch in t.text))
     long_words = sum(1 for t in content if len(t.folded) >= 7)
-    return len(content) / len(tokens) + 0.05 * long_words - 0.2 * digits
+    # Okna przecięte nawiasami/dwukropkami/przecinkami gorzej pasują w cudzysłowie wyszukiwarki
+    inner_punct = len(_INNER_PUNCT_RE.findall(raw_text)) if raw_text else 0
+    return len(content) / len(tokens) + 0.05 * long_words - 0.2 * digits - 0.08 * inner_punct
 
 
 def best_phrase_in_sentence(doc: Document, s_idx: int, min_words: int, max_words: int) -> Phrase | None:
@@ -70,10 +75,10 @@ def best_phrase_in_sentence(doc: Document, s_idx: int, min_words: int, max_words
     step = max(1, size // 3)
     for offset in range(0, len(sent_tokens) - size + 1, step):
         window = sent_tokens[offset:offset + size]
-        score = _window_score(window)
+        text = doc.text[window[0].start:window[-1].end]
+        score = _window_score(window, text)
         if score <= 0:
             continue
-        text = doc.text[window[0].start:window[-1].end]
         folded = fold(text)
         if any(bp in folded for bp in _BOILERPLATE_FOLDED):
             score -= 0.5
@@ -123,20 +128,24 @@ def generate_keyword_queries(
             t for t in doc.tokens[s.tok_start:s.tok_end]
             if t.excluded is None and is_content_word(t.folded) and not any(ch.isdigit() for ch in t.text)
         ]
-        if len(toks) < 8:
+        if len(toks) < 5:
             continue
         unique: dict[str, object] = {}
         for t in toks:
             unique.setdefault(t.stem, t)
+        if len(unique) < 4:
+            continue
         # rzadkie w całym dokumencie i długie słowa niosą najwięcej informacji o temacie zdania
         ranked = sorted(unique.values(), key=lambda t: (freq[t.stem], -len(t.folded)))[:words]
         ranked.sort(key=lambda t: t.start)
         score = sum(len(t.folded) for t in ranked) / len(ranked) - 0.5 * sum(freq[t.stem] > 2 for t in ranked)
+        if len(toks) < 8:
+            score -= 0.4  # lekkie pierwszeństwo dla bogatszych zdań
         candidates.append(KeywordQuery(" ".join(t.text for t in ranked), s.index, score))
     return _spread(candidates, limit, lambda q: q.score)
 
 
-def generate_phrases(doc: Document, limit: int, min_words: int = 10, max_words: int = 15) -> list[Phrase]:
+def generate_phrases(doc: Document, limit: int, min_words: int = 7, max_words: int = 9) -> list[Phrase]:
     candidates = [
         p
         for i in range(len(doc.sentences))

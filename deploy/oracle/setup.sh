@@ -143,12 +143,16 @@ for item in app Dockerfile docker-compose.yml .dockerignore requirements.txt req
   cp -R "$PKG_DIR/$item" "$APP_DIR/$item"
 done
 
-set_env() {  # $1 = klucz, $2 = wartość — podmienia albo dopisuje w .env
-  if grep -q "^$1=" "$APP_DIR/.env"; then
-    sed -i "s|^$1=.*|$1=$2|" "$APP_DIR/.env"
-  else
-    echo "$1=$2" >> "$APP_DIR/.env"
-  fi
+set_env() {  # $1 = klucz, $2 = wartość — bezpieczna podmiana (odporna na |, &, \ w kluczach)
+  local key="$1" val="$2" tmp
+  tmp="$(mktemp "$APP_DIR/.env.tmp.XXXXXX")"
+  awk -v k="$key" -v v="$val" '
+    BEGIN { done = 0 }
+    index($0, k "=") == 1 { print k "=" v; done = 1; next }
+    { print }
+    END { if (!done) print k "=" v }
+  ' "$APP_DIR/.env" > "$tmp"
+  mv "$tmp" "$APP_DIR/.env"
 }
 
 NEW_ENV=0

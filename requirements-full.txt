@@ -4,3 +4,4 @@
 sentence-transformers>=3.0,<6
 torch>=2.2
 numpy>=1.26
+simplemma>=1.1

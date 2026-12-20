@@ -51,22 +51,37 @@ const VIA_LABELS = {
 // 72 → „3 dniach”, 8760 → „365 dniach”, 12 → „12 godzinach”
 const ttlText = (h) => (h % 24 === 0 ? (h === 24 ? "1 dniu" : `${h / 24} dniach`) : `${h} godzinach`);
 const fmtDate = (iso) => (iso ? new Date(iso).toLocaleString("pl-PL", { dateStyle: "short", timeStyle: "short" }) : "");
-const SOURCE_NAMES = { brave: "Brave Search", serper: "Google (Serper)", serpapi: "Google (SerpAPI)", wikipedia: "Wikipedia", openalex: "OpenAlex (publikacje naukowe)" };
-const KIND_LABELS = { web: "internet", wikipedia: "wikipedia", scholar: "publikacja naukowa", local: "baza lokalna" };
+const SOURCE_NAMES = {
+  brave: "Brave Search", serper: "Google (Serper)", serpapi: "Google (SerpAPI)",
+  wikipedia: "Wikipedia", wikipedia_en: "Wikipedia (EN)", openalex: "OpenAlex (publikacje naukowe)",
+};
+const KIND_LABELS = {
+  web: "internet", wikipedia: "wikipedia", wikipedia_en: "wikipedia (EN)",
+  scholar: "publikacja naukowa", local: "baza lokalna",
+};
+const METHOD_LABELS = {
+  tfidf: "parafraza leksykalna",
+  semantic: "parafraza znaczeniowa (synonimy)",
+  cross_lingual: "możliwe tłumaczenie (EN→PL)",
+};
 const level = (p) => (p === null || p === undefined ? "" : p >= 40 ? "high" : p >= 15 ? "mid" : "low");
 const aiLevel = (p) => (p === null || p === undefined ? "" : p >= 65 ? "high" : p >= 35 ? "mid" : "low");
 
 // ------------------------------------------------------------------------ API
 let health = null;
 
-async function api(path, opts = {}) {
+async function api(path, opts = {}, attempt = 0) {
   const headers = { "X-Owner-Token": ownerToken(), ...(opts.headers || {}) };
+  const mtok = window.AndroidBridge?.getSessionToken?.();
+  if (mtok) headers["X-Mobile-Token"] = mtok;
   const key = store.get("plagcheck.access");
   if (key) headers["X-Access-Key"] = key;
   const res = await fetch(path, { ...opts, headers });
-  if (res.status === 401) {
-    await askAccessKey();
-    return api(path, opts);
+  if (res.status === 401 && !mtok) {
+    if (attempt >= 3) throw new Error("Niepoprawny klucz dostępu.");
+    const ok = await askAccessKey(attempt > 0 ? "Niepoprawny klucz dostępu — spróbuj ponownie." : "");
+    if (!ok) throw new Error("Wymagany klucz dostępu.");
+    return api(path, opts, attempt + 1);
   }
   if (!res.ok) {
     let msg = `Błąd ${res.status}`;
@@ -76,11 +91,25 @@ async function api(path, opts = {}) {
   return opts.raw ? res : res.json();
 }
 
-function askAccessKey() {
+function askAccessKey(errMsg = "") {
   return new Promise((resolve) => {
     const dlg = document.getElementById("access-dialog");
     const input = document.getElementById("access-input");
-    dlg.addEventListener("close", () => { store.set("plagcheck.access", input.value.trim()); resolve(); }, { once: true });
+    const errBox = document.getElementById("access-error");
+    const cancelBtn = document.getElementById("access-cancel");
+    if (errBox) {
+      errBox.textContent = errMsg;
+      errBox.classList.toggle("hidden", !errMsg);
+    }
+    input.value = "";
+    const onCancel = () => dlg.close("cancel");
+    cancelBtn?.addEventListener("click", onCancel, { once: true });
+    dlg.addEventListener("close", () => {
+      cancelBtn?.removeEventListener("click", onCancel);
+      const ok = dlg.returnValue === "ok" && input.value.trim().length > 0;
+      if (ok) store.set("plagcheck.access", input.value.trim());
+      resolve(ok);
+    }, { once: true });
     dlg.showModal();
   });
 }
@@ -106,7 +135,7 @@ window.addEventListener("hashchange", route);
 
 // ------------------------------------------------------------ nowe sprawdzenie
 const OPTIONS = [
-  ["web", "Internet", "Wyszukiwanie fraz kontrolnych w sieci i porównanie ze stronami źródłowymi.", true],
+  ["web", "Internet", "Wyszukiwanie fraz kontrolnych i słów kluczowych w sieci oraz porównanie ze stronami źródłowymi.", true],
   ["local", "Baza lokalna", "Porównanie z plikami dodanymi w zakładce „Baza lokalna”.", true],
   ["ai", "Detekcja treści AI", "Cechy stylometryczne i frazy typowe dla modeli językowych.", true],
   ["exclude_quotes", "Wyklucz cytaty", "Tekst w cudzysłowie „…” nie liczy się do podobieństwa.", true],
@@ -188,7 +217,7 @@ function renderNew() {
 
   const sources = (health?.search_sources || []).map((n) => SOURCE_NAMES[n] || n);
   const providerInfo = sources.length
-    ? `Źródła: ${sources.join(", ")}${health.profile === "full" ? " · wykrywanie parafraz synonimicznych włączone" : ""}.`
+    ? `Źródła: ${sources.join(", ")}${health.profile === "full" ? " · wykrywanie parafraz synonimicznych i tłumaczeń włączone" : ""}.`
     : "Wyszukiwanie w sieci jest wyłączone — raport zawiera frazy kontrolne z linkami do ręcznego sprawdzenia.";
   view.append(
     h("h1", {}, "Sprawdź pracę przed oddaniem"),
@@ -208,14 +237,33 @@ async function renderJob(id) {
   }
   if (job.status === "pending" || job.status === "running") {
     const bar = h("div", { style: { width: `${job.progress}%` } });
+    const progressEl = h("div", { class: "progress", role: "progressbar", "aria-valuenow": job.progress, "aria-valuemin": 0, "aria-valuemax": 100 }, bar);
+    const stageEl = h("p", { class: "muted" }, `${job.stage} · ${job.progress}%`);
     box.replaceChildren(
       h("h1", {}, job.filename),
-      h("div", { class: "progress", role: "progressbar", "aria-valuenow": job.progress, "aria-valuemin": 0, "aria-valuemax": 100 }, bar),
-      h("p", { class: "muted" }, `${job.stage} · ${job.progress}%`),
+      progressEl,
+      stageEl,
       h("p", { class: "muted small" }, "Analiza dokumentu 20–40 stron trwa zwykle 1–5 minut. Możesz zamknąć tę kartę — wynik znajdziesz w historii."),
       h("div", { class: "row end" }, h("button", { class: "btn sm danger", onclick: () => stopJob(job, () => route()) }, "Zatrzymaj")),
     );
-    pollTimer = setTimeout(() => { if (location.hash === `#/job/${id}`) { view.replaceChildren(); renderJob(id); } }, 1500);
+    // Płynny polling bez przerysowywania całego widoku (przycisk nie miga i nie traci focusu).
+    const poll = async () => {
+      if (location.hash !== `#/job/${id}`) return;
+      try {
+        const next = await api(`/api/jobs/${id}`);
+        if (next.status === "pending" || next.status === "running") {
+          bar.style.width = `${next.progress}%`;
+          progressEl.setAttribute("aria-valuenow", String(next.progress));
+          stageEl.textContent = `${next.stage} · ${next.progress}%`;
+          pollTimer = setTimeout(poll, 1500);
+        } else {
+          route();
+        }
+      } catch {
+        pollTimer = setTimeout(poll, 2500);
+      }
+    };
+    pollTimer = setTimeout(poll, 1500);
     return;
   }
   if (job.status === "cancelled") {
@@ -244,10 +292,33 @@ function kpi(label, value, sub, lvl) {
   return h("div", { class: `kpi ${lvl ? "level-" + lvl : ""}` }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), h("div", { class: "sub" }, sub));
 }
 
+function computeFilteredSimilarity(r, excludedSources) {
+  if (!excludedSources.size) return r.similarity;
+  const eligible = r.stats.eligible_words || 0;
+  if (!eligible) return { percent: 0, exact_percent: 0, paraphrase_percent: 0 };
+  let exactW = 0, paraW = 0;
+  for (const seg of r.segments) {
+    if ((seg.type === "exact" || seg.type === "paraphrase") && seg.source && !excludedSources.has(seg.source)) {
+      const words = (seg.text.match(/[\p{L}\p{N}_]+(?:[-'’][\p{L}\p{N}_]+)*/gu) || []).length;
+      if (seg.type === "exact") exactW += words;
+      else paraW += words;
+    }
+  }
+  const toPct = (k) => Math.min(100, Math.round((1000 * k) / eligible) / 10);
+  return {
+    percent: toPct(exactW + paraW),
+    exact_percent: toPct(exactW),
+    paraphrase_percent: toPct(paraW),
+  };
+}
+
 function renderReport(job, r) {
   const ai = r.ai || {};
-  const sim = r.similarity;
   const sourcesById = Object.fromEntries(r.sources.map((s) => [s.id, s]));
+  const excludedSources = new Set();
+  let activeTab = "text";
+  let pendingJumpSource = null;
+
   const header = h("div", { class: "row" },
     h("div", {}, h("h1", {}, r.filename), h("div", { class: "muted small" }, `Sprawdzono ${fmtDate(job.created_at)} · raport wygaśnie ${fmtDate(job.expires_at)}`)),
     h("div", { class: "spacer" }),
@@ -261,12 +332,21 @@ function renderReport(job, r) {
       } }, "Usuń"),
     ),
   );
-  const kpis = h("div", { class: "kpis" },
-    kpi("Podobieństwo", pct(sim.percent), `dokładne ${pct(sim.exact_percent)} · parafrazy ${pct(sim.paraphrase_percent)}`, level(sim.percent)),
-    kpi("Prawdopodobieństwo AI", ai.percent == null ? "—" : pct(ai.percent), ai.label ? `${ai.label} · pewność: ${ai.confidence}` : "wyłączone", aiLevel(ai.percent)),
-    kpi("Źródła", String(r.sources.length), r.search?.providers?.length ? searchSummary(r.search) : "bez wyszukiwania w sieci"),
-    kpi("Słowa", String(r.stats.words), `wyłączone z analizy: ${r.stats.excluded_words}`),
-  );
+  const kpisWrap = h("div", { class: "kpis" });
+  const renderKpis = () => {
+    const sim = computeFilteredSimilarity(r, excludedSources);
+    const activeSources = r.sources.length - excludedSources.size;
+    const simSub = excludedSources.size
+      ? `dokładne ${pct(sim.exact_percent)} · parafrazy ${pct(sim.paraphrase_percent)} (wykluczono ${excludedSources.size} źr.)`
+      : `dokładne ${pct(sim.exact_percent)} · parafrazy ${pct(sim.paraphrase_percent)}`;
+    kpisWrap.replaceChildren(
+      kpi("Podobieństwo", pct(sim.percent), simSub, level(sim.percent)),
+      kpi("Prawdopodobieństwo AI", ai.percent == null ? "—" : pct(ai.percent), ai.label ? `${ai.label} · pewność: ${ai.confidence}` : "wyłączone", aiLevel(ai.percent)),
+      kpi("Źródła", String(activeSources), r.search?.providers?.length ? searchSummary(r.search) : "bez wyszukiwania w sieci"),
+      kpi("Słowa", String(r.stats.words), `wyłączone z analizy: ${r.stats.excluded_words}`),
+    );
+  };
+  renderKpis();
   const warnings = (r.warnings || []).map((w) => h("div", { class: "alert warn" }, w));
 
   const tabs = [
@@ -277,37 +357,111 @@ function renderReport(job, r) {
   ];
   const panel = h("div");
   const tabBar = h("div", { class: "tabs", role: "tablist" });
-  const show = (key) => {
+  const show = (key, jumpSource = null) => {
+    activeTab = key;
+    pendingJumpSource = jumpSource;
     tabBar.querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === key)));
     panel.replaceChildren(
-      key === "text" ? textPanel(r, sourcesById)
-        : key === "sources" ? sourcesPanel(r)
+      key === "text" ? textPanel(r, sourcesById, excludedSources, pendingJumpSource)
+        : key === "sources" ? sourcesPanel(r, excludedSources, () => { renderKpis(); show("sources"); }, (srcId) => show("text", srcId))
           : key === "ai" ? aiPanel(ai) : phrasesPanel(r),
     );
   };
   tabs.forEach(([key, label]) => tabBar.append(h("button", { role: "tab", dataset: { tab: key }, onclick: () => show(key) }, label)));
-  view.append(header, kpis, ...warnings, tabBar, panel);
+  view.append(header, kpisWrap, ...warnings, tabBar, panel);
   show("text");
 }
 
-function textPanel(r, sourcesById) {
+function textPanel(r, sourcesById, excludedSources, initialSourceFilter = null) {
   let mode = "sim";
+  let sourceFilter = initialSourceFilter ? String(initialSourceFilter) : "all";
+  let hitEls = [];
+  let hitPos = -1;
   const chunkPct = Object.fromEntries(((r.ai || {}).chunks || []).map((c) => [c.index, c.percent]));
+  const paraByKey = new Map();
+  for (const p of (r.paraphrases || [])) {
+    if (p.sentence_index != null) paraByKey.set(`${p.source}:${p.sentence_index}`, p);
+  }
+  const exactExcerpts = r.exact_excerpts || {};
+
   const docEl = h("div", { class: "doc-text", tabindex: "0", "aria-label": "Tekst dokumentu z podświetleniami" });
   const detail = h("div", { class: "detail-pop hidden", role: "status" });
   const legend = h("div", { class: "legend" });
+  const navInfo = h("span", { class: "muted small" });
+
+  const sentenceFullText = (sentIdx, fallbackText) => {
+    if (sentIdx == null) return fallbackText;
+    const joined = r.segments.filter((s) => s.sentence === sentIdx).map((s) => s.text).join("").trim();
+    return joined || fallbackText;
+  };
+
+  const showSource = (id, type, sentIdx, segText, markEl) => {
+    const src = sourcesById[id];
+    docEl.querySelectorAll("mark.focus, mark.active-hit").forEach((m) => m.classList.remove("focus", "active-hit"));
+    docEl.querySelectorAll(`mark[data-source="${id}"]`).forEach((m) => m.classList.add("focus"));
+    if (markEl) markEl.classList.add("active-hit");
+    if (!src) return;
+    const para = (sentIdx != null ? paraByKey.get(`${id}:${sentIdx}`) : null)
+      || (type === "paraphrase" ? (r.paraphrases || []).find((p) => p.source === id) : null);
+    const srcExcerpt = type === "paraphrase"
+      ? para?.source_excerpt
+      : (sentIdx != null ? exactExcerpts[`${id}:${sentIdx}`] : null);
+    const userExcerpt = para?.sentence || sentenceFullText(sentIdx, segText);
+    const methodLabel = para ? (METHOD_LABELS[para.method] || "parafraza") : "dopasowanie dokładne / bliskie";
+    const closeBtn = h("button", { class: "btn sm", type: "button", onclick: () => detail.classList.add("hidden") }, "Zamknij");
+    fill(detail,
+      h("div", { class: "detail-head" },
+        h("div", {},
+          h("b", {}, `[${src.id}] ${src.title}`), " ",
+          h("span", { class: para?.method === "cross_lingual" ? "badge xl" : "badge" }, methodLabel),
+          para ? h("span", { class: "muted small" }, ` · ${(para.score * 100).toFixed(0)}%`) : null,
+        ),
+        closeBtn,
+      ),
+      src.url ? h("a", { href: src.url, target: "_blank", rel: "noopener noreferrer", class: "small" }, src.url) : h("span", { class: "muted small" }, "Plik z bazy lokalnej"),
+      h("div", { class: "muted small" }, `Udział: ${shareText(src)} · wspólne słowa: ${src.matched_words} · parafrazy: ${src.paraphrases}`),
+      srcExcerpt ? h("div", { class: "side-by-side" },
+        h("div", { class: "sbs-col" }, h("div", { class: "sbs-head" }, "Twój tekst"), userExcerpt),
+        h("div", { class: "sbs-col" }, h("div", { class: "sbs-head" }, "Fragment ze źródła"), srcExcerpt),
+      ) : null,
+    );
+    detail.classList.remove("hidden");
+  };
+
+  const showChunk = (idx) => {
+    const c = (r.ai.chunks || []).find((x) => x.index === idx);
+    if (!c) return;
+    fill(detail,
+      h("b", {}, `Fragment ${idx + 1}: ${pct(c.percent)} (${c.label})`),
+      ...c.reasons.map((x) => h("div", { class: "small" }, `${x.direction === "ai" ? "▲" : "▼"} ${x.label}: ${x.description}`)),
+      c.markers.length ? h("div", { class: "small muted" }, "Frazy-markery: ", c.markers.join(", ")) : null,
+    );
+    detail.classList.remove("hidden");
+  };
+
+  const focusHit = (index) => {
+    if (!hitEls.length) return;
+    hitPos = (index + hitEls.length) % hitEls.length;
+    const el = hitEls[hitPos];
+    navInfo.textContent = `Trafienie ${hitPos + 1} / ${hitEls.length}`;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.click();
+  };
 
   const draw = () => {
     detail.classList.add("hidden");
+    hitEls = [];
+    hitPos = -1;
     legend.replaceChildren(...(mode === "sim"
       ? [
         h("span", {}, h("span", { class: "swatch", style: { background: "var(--exact)" } }), "dopasowanie dokładne / bliskie"),
-        h("span", {}, h("span", { class: "swatch", style: { background: "var(--para)" } }), "parafraza"),
+        h("span", {}, h("span", { class: "swatch", style: { background: "var(--para)" } }), "parafraza / tłumaczenie"),
         h("span", {}, h("span", { class: "swatch", style: { background: "var(--surface-2)" } }), "przekreślone = wyłączone (cytat, bibliografia)"),
       ]
       : [h("span", {}, "Kolor fragmentu = szacowane prawdopodobieństwo AI (im cieplejszy, tym wyższe). Kliknij fragment, by zobaczyć uzasadnienie.")]));
     const frag = document.createDocumentFragment();
     const segs = r.segments;
+    let prevRunKey = "";
     segs.forEach((seg, i) => {
       if (mode === "ai") {
         const p = seg.chunk != null ? chunkPct[seg.chunk] : null;
@@ -319,63 +473,73 @@ function textPanel(r, sourcesById) {
         }, seg.text));
         return;
       }
-      if (seg.type === "exact" || seg.type === "paraphrase") {
+      const visibleMatch = (seg.type === "exact" || seg.type === "paraphrase")
+        && seg.source && !excludedSources.has(seg.source)
+        && (sourceFilter === "all" || String(seg.source) === sourceFilter);
+      if (visibleMatch) {
         const src = sourcesById[seg.source];
-        frag.append(h("mark", {
-          class: seg.type, dataset: { source: seg.source ?? "" },
+        const mark = h("mark", {
+          class: seg.type, dataset: { source: seg.source ?? "", sentence: seg.sentence ?? "" },
           title: src ? `[${src.id}] ${src.title}` : "",
-          onclick: () => showSource(seg.source, seg.type),
-        }, seg.text));
+        }, seg.text);
+        mark.addEventListener("click", () => showSource(seg.source, seg.type, seg.sentence, seg.text, mark));
+        frag.append(mark);
+        const runKey = `${seg.source}:${seg.type}:${seg.sentence ?? i}`;
+        if (runKey !== prevRunKey) {
+          hitEls.push(mark);
+          prevRunKey = runKey;
+        }
         const next = segs[i + 1];
-        if (src && (!next || next.source !== seg.source || next.type !== seg.type)) frag.append(h("sup", {}, `[${src.id}]`));
+        const nextVisible = next && next.source === seg.source && next.type === seg.type;
+        if (src && !nextVisible) frag.append(h("sup", {}, `[${src.id}]`));
       } else if (seg.type === "excluded") {
+        prevRunKey = "";
         frag.append(h("span", { class: "excluded", title: `Wyłączone: ${seg.reason || ""}` }, seg.text));
       } else {
+        prevRunKey = "";
         frag.append(seg.text);
       }
     });
     docEl.replaceChildren(frag);
+    navInfo.textContent = mode === "sim"
+      ? (hitEls.length ? `Trafień: ${hitEls.length}` : "Brak trafień w tym widoku")
+      : "";
   };
 
-  const showSource = (id, type) => {
-    const src = sourcesById[id];
-    docEl.querySelectorAll("mark.focus").forEach((m) => m.classList.remove("focus"));
-    docEl.querySelectorAll(`mark[data-source="${id}"]`).forEach((m) => m.classList.add("focus"));
-    if (!src) return;
-    const para = (r.paraphrases || []).filter((p) => p.source === id).slice(0, 1)[0];
-    fill(detail, 
-      h("b", {}, `[${src.id}] ${src.title}`), " ",
-      h("span", { class: "badge" }, type === "paraphrase" ? "parafraza" : "dopasowanie"), h("br"),
-      src.url ? h("a", { href: src.url, target: "_blank", rel: "noopener noreferrer" }, src.url) : h("span", { class: "muted" }, "Plik z bazy lokalnej"),
-      h("div", { class: "muted small" }, `Udział: ${shareText(src)} · wspólne słowa: ${src.matched_words} · parafrazy: ${src.paraphrases}`),
-      para && type === "paraphrase" ? h("div", { class: "small", style: { marginTop: "6px" } }, "Fragment źródła: „", para.source_excerpt, "”") : null,
-    );
-    detail.classList.remove("hidden");
-  };
-  const showChunk = (idx) => {
-    const c = (r.ai.chunks || []).find((x) => x.index === idx);
-    if (!c) return;
-    fill(detail, 
-      h("b", {}, `Fragment ${idx + 1}: ${pct(c.percent)} (${c.label})`),
-      ...c.reasons.map((x) => h("div", { class: "small" }, `${x.direction === "ai" ? "▲" : "▼"} ${x.label}: ${x.description}`)),
-      c.markers.length ? h("div", { class: "small muted" }, "Frazy-markery: ", c.markers.join(", ")) : null,
-    );
-    detail.classList.remove("hidden");
-  };
+  const activeSources = r.sources.filter((s) => !excludedSources.has(s.id));
+  const filterSelect = activeSources.length > 1
+    ? h("select", {
+      "aria-label": "Filtruj po źródle",
+      onchange: (e) => { sourceFilter = e.target.value; draw(); if (hitEls.length && sourceFilter !== "all") focusHit(0); },
+    },
+      h("option", { value: "all" }, `Wszystkie źródła (${activeSources.length})`),
+      ...activeSources.map((s) => h("option", { value: String(s.id), selected: String(s.id) === sourceFilter }, `[${s.id}] ${s.title.slice(0, 40)} (${pct(s.percent)})`)),
+    ) : null;
 
-  const modeSel = h("div", { class: "row", style: { marginBottom: "10px" } },
-    h("span", { class: "muted small" }, "Widok:"),
-    h("button", { class: "btn sm", "aria-pressed": "true", onclick: (e) => { mode = "sim"; setPressed(e.target); draw(); } }, "Podobieństwo"),
-    r.ai && r.ai.chunks && r.ai.chunks.length
-      ? h("button", { class: "btn sm", "aria-pressed": "false", onclick: (e) => { mode = "ai"; setPressed(e.target); draw(); } }, "Detekcja AI")
-      : null,
+  const navControls = h("div", { class: "row" },
+    filterSelect,
+    h("button", { class: "btn sm", type: "button", title: "Poprzednie trafienie", onclick: () => focusHit(hitPos <= 0 ? hitEls.length - 1 : hitPos - 1) }, "◀"),
+    h("button", { class: "btn sm", type: "button", title: "Następne trafienie", onclick: () => focusHit(hitPos + 1) }, "▶"),
+    navInfo,
   );
-  const setPressed = (btn) => modeSel.querySelectorAll("button").forEach((b) => {
+
+  const modeSel = h("div", { class: "doc-toolbar" },
+    h("span", { class: "muted small" }, "Widok:"),
+    h("button", { class: "btn sm primary", "aria-pressed": "true", onclick: (e) => { mode = "sim"; setPressed(e.target); navControls.classList.remove("hidden"); draw(); } }, "Podobieństwo"),
+    r.ai && r.ai.chunks && r.ai.chunks.length
+      ? h("button", { class: "btn sm", "aria-pressed": "false", onclick: (e) => { mode = "ai"; setPressed(e.target); navControls.classList.add("hidden"); draw(); } }, "Detekcja AI")
+      : null,
+    h("div", { class: "spacer" }),
+    navControls,
+  );
+  const setPressed = (btn) => modeSel.querySelectorAll("button[aria-pressed]").forEach((b) => {
     b.setAttribute("aria-pressed", String(b === btn));
     b.classList.toggle("primary", b === btn);
   });
-  modeSel.querySelector("button").classList.add("primary");
   draw();
+  if (initialSourceFilter && hitEls.length) {
+    setTimeout(() => focusHit(0), 50);
+  }
   return h("div", {}, modeSel, legend, docEl, detail);
 }
 
@@ -400,28 +564,58 @@ function searchStats(r) {
       st.detail ? h("div", { class: "muted small" }, "Odpowiedź serwera: ", st.detail) : null)));
 }
 
-function sourcesPanel(r) {
+function sourcesPanel(r, excludedSources, onExclusionChange, onJumpToSource) {
   if (!r.sources.length) {
     return h("div", {}, h("div", { class: "card empty" }, "Nie znaleziono pasujących źródeł.",
       h("div", { class: "small" }, "Brak dopasowań nie gwarantuje braku plagiatu — wyszukiwanie obejmuje wybrane frazy i publiczne źródła.")),
       searchStats(r));
   }
-  const list = h("div", { class: "source-list" }, r.sources.map((s) => h("div", { class: "source" },
-    h("div", { class: "num" }, String(s.id)),
-    h("div", { style: { minWidth: "0" } },
-      h("div", { class: "title" }, s.title, " ", h("span", { class: "badge" }, KIND_LABELS[s.kind] || s.kind)),
-      s.url ? h("a", { class: "url", href: s.url, target: "_blank", rel: "noopener noreferrer" }, s.url) : h("div", { class: "url" }, "plik referencyjny"),
-      h("div", { class: "small muted" }, `wspólne słowa: ${s.matched_words} · zdania-parafrazy: ${s.paraphrases}`),
-      s.via ? h("div", { class: "small muted" }, VIA_LABELS[s.via] || s.via) : null,
-    ),
-    h("div", { class: s.percent === 0 && s.matched_words > 0 ? "pct small muted" : "pct", title: "Udział słów przypisanych tylko do tego źródła" }, shareText(s)),
-  )));
-  const paras = (r.paraphrases || []).slice(0, 30).map((p) => h("div", { class: "reason" },
-    h("div", { class: "small muted" }, `Źródło [${p.source}] · podobieństwo ${(p.score * 100).toFixed(0)}% · ${p.method === "semantic" ? "znaczeniowe (synonimy)" : "leksykalne"}`),
-    h("div", {}, "Twój tekst: „", p.sentence, "”"),
-    h("div", { class: "muted" }, "Źródło: „", p.source_excerpt, "”"),
-  ));
-  return h("div", {}, list, paras.length ? h("section", { class: "card", style: { marginTop: "16px" } }, h("h3", {}, "Wykryte parafrazy"), paras) : null, searchStats(r));
+  const restoreBar = excludedSources.size
+    ? h("div", { class: "row end", style: { marginBottom: "10px" } },
+      h("span", { class: "muted small" }, `Wykluczono z wyniku: ${excludedSources.size}`),
+      h("button", { class: "btn sm", type: "button", onclick: () => { excludedSources.clear(); onExclusionChange(); } }, "Przywróć wszystkie"))
+    : null;
+
+  const list = h("div", { class: "source-list" }, r.sources.map((s) => {
+    const isOff = excludedSources.has(s.id);
+    const cb = h("input", {
+      type: "checkbox",
+      title: "Uwzględnij źródło w wyniku podobieństwa",
+      onchange: () => {
+        if (cb.checked) excludedSources.delete(s.id);
+        else excludedSources.add(s.id);
+        onExclusionChange();
+      },
+    });
+    cb.checked = !isOff;
+    return h("div", { class: `source${isOff ? " muted-src" : ""}` },
+      h("div", { class: "source-check" }, cb, h("div", { class: "num" }, String(s.id))),
+      h("div", { style: { minWidth: "0" } },
+        h("div", { class: "title" }, s.title, " ",
+          h("span", { class: "badge" }, KIND_LABELS[s.kind] || s.kind),
+          s.cross_lingual ? [" ", h("span", { class: "badge xl" }, "EN→PL")] : null,
+        ),
+        s.url ? h("a", { class: "url", href: s.url, target: "_blank", rel: "noopener noreferrer" }, s.url) : h("div", { class: "url" }, "plik referencyjny"),
+        h("div", { class: "small muted" }, `wspólne słowa: ${s.matched_words} · zdania-parafrazy: ${s.paraphrases}`),
+        s.via ? h("div", { class: "small muted" }, VIA_LABELS[s.via] || s.via) : null,
+      ),
+      h("div", { class: "row" },
+        h("div", { class: s.percent === 0 && s.matched_words > 0 ? "pct small muted" : "pct", title: "Udział słów przypisanych tylko do tego źródła" }, shareText(s)),
+        !isOff ? h("button", { class: "btn sm", type: "button", onclick: () => onJumpToSource(s.id) }, "Pokaż") : null,
+      ),
+    );
+  }));
+  const paras = (r.paraphrases || [])
+    .filter((p) => !excludedSources.has(p.source))
+    .slice(0, 30)
+    .map((p) => h("div", { class: "reason" },
+      h("div", { class: "small muted" }, `Źródło [${p.source}] · podobieństwo ${(p.score * 100).toFixed(0)}% · ${METHOD_LABELS[p.method] || "leksykalna"}`),
+      h("div", { class: "side-by-side" },
+        h("div", { class: "sbs-col" }, h("div", { class: "sbs-head" }, "Twój tekst"), p.sentence),
+        h("div", { class: "sbs-col" }, h("div", { class: "sbs-head" }, "Źródło"), p.source_excerpt),
+      ),
+    ));
+  return h("div", {}, restoreBar, list, paras.length ? h("section", { class: "card", style: { marginTop: "16px" } }, h("h3", {}, "Wykryte parafrazy"), paras) : null, searchStats(r));
 }
 
 function aiPanel(ai) {
@@ -577,27 +771,28 @@ const SETTINGS_FORM = [
     ["SERPAPI_API_KEY", "secret", "SerpAPI (Google)"],
   ]],
   ["Darmowe źródła", "", [
-    ["SEARCH_WIKIPEDIA", "bool", "Wikipedia"],
+    ["SEARCH_WIKIPEDIA", "bool", "Wikipedia (PL)"],
+    ["SEARCH_WIKIPEDIA_EN", "bool", "Wikipedia (EN) — pomaga wykrywać tłumaczenia z angielskiego"],
     ["SEARCH_OPENALEX", "bool", "OpenAlex — publikacje naukowe"],
     ["OPENALEX_MAILTO", "text", "E-mail kontaktowy dla Wikipedii i OpenAlex (opcjonalnie — mniej blokad „za dużo zapytań”)"],
   ]],
   ["Zakres wyszukiwania", "Więcej zapytań = wyższa skuteczność, ale dłuższa analiza i większe zużycie limitu płatnego API.", [
-    ["MAX_WEB_QUERIES", "int", "Frazy dokładne na źródło"],
+    ["MAX_WEB_QUERIES", "int", "Limit zapytań do płatnej wyszukiwarki"],
     ["KEYWORD_QUERIES", "int", "Zapytania słowami kluczowymi (wykrywają parafrazy)"],
     ["WIKIPEDIA_MAX_QUERIES", "int", "Limit zapytań do Wikipedii (1 na sekundę)"],
-    ["KEYWORD_QUERIES_WEB", "bool", "Słowa kluczowe także do płatnej wyszukiwarki"],
+    ["KEYWORD_QUERIES_WEB", "bool", "Tryb hybrydowy (70% frazy + 30% słowa kluczowe) w płatnej wyszukiwarce"],
     ["MAX_PAGES_FETCHED", "int", "Maks. stron pobieranych do porównania"],
     ["ARCHIVE_MAX_PAGES", "int", "Strony niedostępne: maks. kopii z Internet Archive (0 = wyłączone)"],
   ]],
   ["Wykrywanie parafraz", "Niższy próg = więcej wykrytych parafraz, ale też więcej fałszywych trafień.", [
-    ["SEMANTIC_ENABLED", "bool", "Model znaczeniowy (synonimy) — działa w telefonie"],
+    ["SEMANTIC_ENABLED", "bool", "Model znaczeniowy (synonimy i tłumaczenia) — działa w telefonie"],
     ["SEMANTIC_THRESHOLD", "float", "Próg modelu znaczeniowego (0,5–0,98)"],
     ["PARAPHRASE_THRESHOLD", "float", "Próg parafraz leksykalnych (0,3–0,95)"],
   ]],
 ];
 const PRESETS = {
-  max: { MAX_WEB_QUERIES: 80, KEYWORD_QUERIES: 60, MAX_PAGES_FETCHED: 40, ARCHIVE_MAX_PAGES: 15, SEMANTIC_ENABLED: true, SEMANTIC_THRESHOLD: 0.78, PARAPHRASE_THRESHOLD: 0.55 },
-  std: { MAX_WEB_QUERIES: 40, KEYWORD_QUERIES: 30, MAX_PAGES_FETCHED: 24, ARCHIVE_MAX_PAGES: 8, SEMANTIC_ENABLED: true, SEMANTIC_THRESHOLD: 0.8, PARAPHRASE_THRESHOLD: 0.6 },
+  max: { MAX_WEB_QUERIES: 80, KEYWORD_QUERIES: 60, MAX_PAGES_FETCHED: 40, ARCHIVE_MAX_PAGES: 15, SEMANTIC_ENABLED: true, SEMANTIC_THRESHOLD: 0.78, PARAPHRASE_THRESHOLD: 0.55, SEARCH_WIKIPEDIA_EN: true },
+  std: { MAX_WEB_QUERIES: 40, KEYWORD_QUERIES: 30, MAX_PAGES_FETCHED: 24, ARCHIVE_MAX_PAGES: 8, SEMANTIC_ENABLED: true, SEMANTIC_THRESHOLD: 0.8, PARAPHRASE_THRESHOLD: 0.6, SEARCH_WIKIPEDIA_EN: false },
 };
 
 async function renderSettings() {

@@ -15,5 +15,10 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'test.sqlite3'}")
     monkeypatch.setenv("SEARCH_PROVIDER", "none")
     monkeypatch.setenv("WORKER_MODE", "cron")
+    monkeypatch.setenv("RATE_LIMIT_CHECKS_PER_HOUR", "0")
     monkeypatch.delenv("ACCESS_KEY", raising=False)
+    from app import main as app_main
+
+    app_main._check_limiter.clear()
+    app_main._auth_fail_limiter.clear()
     yield

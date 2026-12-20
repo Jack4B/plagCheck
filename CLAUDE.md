@@ -9,7 +9,7 @@
 Alternatywa: CT8.pl (MyDevil, FreeBSD, Passenger, profil lite).
 **Konspekt:** `docs/konspekt.md`. Skill cyklu życia: `.claude/skills/plagiarism-detector-lifecycle/`.
 
-## Stan (v1.4.8)
+## Stan (v2.0.0)
 
 Etapy 1–6 konspektu zrealizowane. **Koncepcja v1.1** (`docs/KONCEPCJA.md`): dwa profile jednej bazy kodu —
 **lite** (CT8, Passenger, czysty Python) i **full** (Docker/VPS, + parafrazy synonimiczne przez embeddingi);
@@ -22,6 +22,12 @@ ustawienia w aplikacji (`/api/settings`, tylko MOBILE_MODE). Budowa APK: `.githu
 Skill pisania po polsku: `.claude/skills/polski-jak-czlowiek/` — używaj go do wszystkich tekstów PL.
 **v1.4.8:** portale informacyjne — treść z JSON-LD, snippety zawsze w porównaniu, kopie z Internet Archive
 (`docs/solutions/014`); sonda portali `scripts/probe_portals.py` (workflow „Sonda portali”), bo sesja nie ma wyjścia do portali.
+**v2.0.0:** pełny pakiet ulepszeń po audycie (`docs/solutions/015-plagcheck-2.0.md`):
+- bezpieczeństwo i RODO: token sesyjny APK (`X-Mobile-Token`), strumieniowe limity ZIP i dekompresji gzip/deflate, brak plaintext `query` w `search_cache`, `expires_at` w `get_job`, rate-limiting `/api/check` i ochrona `/api/docs`,
+- ekstraktory i HTTP: DOCX bez duplikacji zagnieżdżonych akapitów + przypisy dolne/końcowe, PDF bez żywej paginy i z łączeniem zdań między stronami, detekcja `<meta charset>` i raw deflate,
+- skuteczność: krótsze frazy (7–9 słów), hybrydowy plan web (70% frazy + 30% słowa kluczowe), kwoty pobierania per źródło i globalny timeout, `simplemma` w `full`, stem-shingles, okna 2-zdaniowe, OpenAlex `pdf_url`, plagiat tłumaczeniowy EN→PL (+ opcjonalna Wikipedia EN),
+- detekcja AI v2: granice słów i deduplikacja markerów, usunięcie terminologii dziedzinowej, MATTR, *semantic smoothness*,
+- UX raportu: widok **side-by-side**, nawigacja `◀/▶`, skok ze źródła do tekstu, wykluczanie źródeł w locie, eksport HTML z parafrazami i dark mode, cache `_viterbi` w `minilm_numpy.py`.
 **Aktualizacje APK (Obtainium):** każda zmiana dla telefonu wymaga podbicia `__version__` w `app/__init__.py` —
 workflow publikuje wtedy GitHub Release `v<wersja>` z APK; bez podbicia Obtainium nie zobaczy aktualizacji.
 
@@ -29,10 +35,10 @@ workflow publikuje wtedy GitHub Release `v<wersja>` z APK; bez podbicia Obtainiu
 
 - **Backend:** Python 3.11+ / FastAPI 0.115 + **pydantic v1** (czysty Python — v2 wymaga kompilacji Rusta na FreeBSD)
 - **Uruchamianie na CT8:** Passenger (`passenger_wsgi.py`, ASGI→WSGI przez `a2wsgi`) + cron `python -m app.worker run`
-- **NLP:** własne, lekkie — tokenizacja, składanie diakrytyków, stemmer regułowy PL, TF-IDF; opcjonalnie `simplemma`
-- **Wyszukiwanie:** Brave / Serper / SerpAPI + Wikipedia + OpenAlex — równolegle (urllib)
-- **Baza lokalna:** odciski winnowing (MOSS) w tabeli `ref_fingerprints` zamiast Elasticsearch/FAISS
-- **Profil full:** sentence-transformers (`paraphrase-multilingual-MiniLM-L12-v2`), torch CPU — `requirements-full.txt`, `Dockerfile`
+- **NLP:** własne, lekkie — tokenizacja, składanie diakrytyków, stemmer regułowy PL, TF-IDF (okna 1–2 zdaniowe), stem-shingles; w profilu `full` automatyczna lematyzacja `simplemma`
+- **Wyszukiwanie:** Brave / Serper / SerpAPI (hybryda frazy+słowa kluczowe) + Wikipedia PL/EN + OpenAlex (`pdf_url`) — równolegle (urllib)
+- **Baza lokalna:** odciski winnowing (MOSS) w tabeli `ref_fingerprints` (indeks złożony `(hash, ref_id)`) zamiast Elasticsearch/FAISS
+- **Profil full:** sentence-transformers (`paraphrase-multilingual-MiniLM-L12-v2`), torch CPU, `simplemma` — `requirements-full.txt`, `Dockerfile`
 - **Pliki:** zipfile + xml.etree (DOCX/ODT), pypdf (PDF)
 - **Baza:** SQLAlchemy Core — SQLite (domyślnie) lub MySQL (PyMySQL)
 - **Frontend:** vanilla JS (ES modules) + CSS, bez kroku budowania, CSP `script-src 'self'`

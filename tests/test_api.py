@@ -74,7 +74,7 @@ def test_full_flow_web_report_export_delete(client, fake_provider):
     # segmenty odtwarzają dokładnie tekst dokumentu
     assert "".join(s["text"] for s in report["segments"]).startswith("Wstęp\n\nMoja praca")
     assert report["phrases"] and any(p["found"] for p in report["phrases"])
-    assert fake_provider.queries and all(q.startswith('"') for q in fake_provider.queries)
+    assert fake_provider.queries and any(q.startswith('"') for q in fake_provider.queries)
     assert "To nie jest zamiennik JSA" in report["disclaimer"]
 
     export = client.get(f"/api/jobs/{job_id}/export.html", headers=OWNER)

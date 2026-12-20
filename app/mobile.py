@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import threading
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
@@ -33,6 +34,7 @@ MOBILE_DEFAULTS = {
     "HTTP_TIMEOUT": "15",
     "REPORT_TTL_HOURS": str(24 * 365),
     "MAX_UPLOAD_MB": "40",
+    "RATE_LIMIT_CHECKS_PER_HOUR": "0",
 }
 
 # Ustawienia edytowalne w aplikacji: nazwa → typ (secret | text | bool | int | float)
@@ -42,6 +44,7 @@ EDITABLE = {
     "SERPAPI_API_KEY": "secret",
     "OPENALEX_MAILTO": "text",  # e-mail kontaktowy: OpenAlex (mailto) i User-Agent dla Wikipedii
     "SEARCH_WIKIPEDIA": "bool",
+    "SEARCH_WIKIPEDIA_EN": "bool",
     "SEARCH_OPENALEX": "bool",
     "MAX_WEB_QUERIES": "int",
     "KEYWORD_QUERIES": "int",
@@ -63,8 +66,13 @@ LIMITS = {
 # każdym starcie gubiłby zapamiętane opcje. Zapasowo dowolny wolny port.
 PREFERRED_PORT = 47811
 
-_state: dict = {"port": None, "model_dir": ""}
+_state: dict = {"port": None, "model_dir": "", "token": ""}
 _start_lock = threading.Lock()
+
+
+def get_session_token() -> str:
+    """Jednorazowy token sesji lokalnego serwera APK (chroni 127.0.0.1 przed innymi aplikacjami)."""
+    return _state.get("token", "")
 
 
 def validate(values: dict) -> dict[str, str]:
@@ -119,7 +127,7 @@ def public_view(stored: dict[str, str]) -> dict:
         if kind == "secret":
             out[key] = {"set": bool(value), "hint": ("••••" + value[-4:]) if len(value) >= 8 else ("••••" if value else "")}
         elif kind == "bool":
-            out[key] = value in ("1", "true", "yes", "on", "tak") if value != "" else key != "KEYWORD_QUERIES_WEB"
+            out[key] = value in ("1", "true", "yes", "on", "tak") if value != "" else key not in ("SEARCH_WIKIPEDIA_EN",)
         else:
             out[key] = value
     out["_model_available"] = bool(_state["model_dir"])
@@ -142,6 +150,7 @@ def start(data_dir: str, model_dir: str = "") -> int:
             return _state["port"]
         os.environ.update(MOBILE_DEFAULTS)
         os.environ["DATA_DIR"] = data_dir
+        _state["token"] = secrets.token_urlsafe(24)
         from .services.semantic import is_model_dir
 
         if model_dir and is_model_dir(model_dir):
